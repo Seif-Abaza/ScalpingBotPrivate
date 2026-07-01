@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SCALPX — Crypto Scalping Terminal</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="{{ url_for('static', filename='style.css') }}" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=DM+Mono:wght@300;400;500&display=swap"
+        rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/vue@3/dist/vue.global.prod.js"></script>
+    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+</head>
+{% raw %}
+
+<body>
+    <div id="app">
+        <div v-if="toastMsg" class="toast" :class="'toast-'+toastType"><span class="toast-icon">{{ toastType==='success'
+                ? '✓' : '✕' }}</span>{{ toastMsg }}</div>
+        <nav class="sidebar">
+            <div class="logo">
+                <h1>SCALPX</h1><span>Crypto Scalper Terminal</span>
+            </div>
+            <div class="nav">
+                <a :class="{active:tab==='dashboard'}" @click="tab='dashboard'"><span
+                        class="icon">◈</span><span>Dashboard</span></a>
+                <a :class="{active:tab==='strategies'}" @click="tab='strategies'"><span
+                        class="icon">◎</span><span>Strategies</span></a>
+                <a :class="{active:tab==='indicators'}" @click="tab='indicators'"><span
+                        class="icon">◆</span><span>Indicators</span></a>
+                <a :class="{active:tab==='risk'}" @click="tab='risk'"><span class="icon">◇</span><span>Risk
+                        Mgmt</span></a>
+                <a :class="{active:tab==='trades'}" @click="tab='trades'"><span
+                        class="icon">◉</span><span>Trades</span></a>
+                <a :class="{active:tab==='settings'}" @click="tab='settings'"><span
+                        class="icon">⚙</span><span>Settings</span></a>
+            </div>
+            <div class="sidebar-footer">v2.0 </div>
+        </nav>
+        <header class="topbar">
+            <span class="status-dot" :class="connected?'on':'off'"></span>
+            <span style="font-size:11px;color:var(--t2)">{{ connected ? exchange.toUpperCase() : 'Disconnected' }}</span>
+            <div class="bal">Balance: <span>{{ balance.toFixed(8) }}</span></div>
+            <div class="toggles">
+                <button class="btn btn-sm" :class="sandbox?'':'btn-red'" @click="sandbox=!sandbox">{{ sandbox ? '🧪 Sandbox' : '🔴 LIVE' }}</button>
+                <button class="btn btn-sm" @click="tradingMode=tradingMode==='spot'?'futures':'spot'">{{ tradingMode === 'spot' ? '◎ Spot' : '⚡ Futures' }}</button>
+                <button class="btn btn-sm" :class="running?'btn-red':'btn-accent'" @click="toggleBot">{{ running ? '■ Stop' : '▶ Start' }}</button>
+            </div>
+        </header>
+        <main class="main">
+            <section v-if="tab==='dashboard'" class="section-enter">
+                <div class="metrics">
+                    <div class="metric">
+                        <div class="val" :class="dailyPnl>=0?'p-pos':'p-neg'">{{ dailyPnl.toFixed(2) }}</div>
+                        <div class="lbl">Daily P&amp;L</div>
+                    </div>
+                    <div class="metric">
+                        <div class="val" :class="totalPnl>=0?'p-pos':'p-neg'">{{ totalPnl.toFixed(2) }}</div>
+                        <div class="lbl">Total P&amp;L</div>
+                    </div>
+                    <div class="metric">
+                        <div class="val" style="color:var(--accent)">{{ winRate }}%</div>
+                        <div class="lbl">Win Rate</div>
+                    </div>
+                    <div class="metric">
+                        <div class="val">{{ filteredOpenPositions.length }}</div>
+                        <div class="lbl">Open Positions</div>
+                    </div>
+                </div>
+                <div class="grid-23">
+                    <div class="card">
+                        <h3>P&amp;L Curve</h3>
+                        <div class="chart-wrap"><canvas id="pnlChart"></canvas></div>
+                    </div>
+                    <div class="card">
+                        <h3>Coin Allocations</h3>
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Pair</th>
+                                    <th>Weight</th>
+                                    <th>Target</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr v-for="a in filteredAllocations" :key="a.symbol" class="cursor-pointer"
+                                    @click="analyzeCoin(a.symbol)">
+                                    <td>{{ a.symbol }}</td>
+                                    <td>{{ (a.weight*100).toFixed(1) }}%</td>
+                                    <td class="p-pos">{{ a.target_amount.toFixed(2) }}</td>
+                                </tr>
+                                <tr v-if="!filteredAllocations.length">
+                                    <td colspan="3" style="color:var(--t3);text-align:center">No allocations for selected pairs</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="card">
+                    <h3>Open Positions</h3>
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Symbol</th>
+                                <th>Side</th>
+                                <th>Entry</th>
+                                <th>Size</th>
+                                <th>SL</th>
+                                <th>TP</th>
+                                <th>PnL</th>
+                                <th>Strategy</th>
+                                <th>Entry Info</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <template v-for="p in filteredOpenPositions" :key="p.id">
+                                <tr>
+                                    <td>{{ p.symbol }}</td>
+                                    <td><span class="badge" :class="p.side==='buy'?'badge-green':'badge-red'">{{
+                                            p.side.toUpperCase() }}</span></td>
+                                    <td>{{ p.entry_price }}</td>
+                                    <td>{{ p.size }}</td>
+                                    <td>{{ p.stop_loss }}</td>
+                                    <td>{{ p.take_profit }}</td>
+                                    <td :class="p.unrealized_pnl>=0?'p-pos':'p-neg'">{{ p.unrealized_pnl.toFixed(4) }}</td>
+                                    <td style="color:var(--t3)">{{ p.strategy }}</td>
+                                    <td>
+                                        <span v-if="p.entry_info" class="badge badge-accent cursor-pointer"
+                                            @click="expandedPosition = expandedPosition === p.id ? null : p.id"
+                                            style="font-size:10px;padding:2px 8px">
+                                            {{ expandedPosition === p.id ? '▼ Hide' : '▶ View' }}
+                                        </span>
+                                        <span v-else style="color:var(--t3);font-size:11px">—</span>
+                                    </td>
+                                </tr>
+                                <tr v-if="expandedPosition === p.id && p.entry_info" style="background:var(--bg2)">
+                                    <td colspan="9" style="padding:12px 16px">
+                                        <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:start">
+                                            <div style="flex:1;min-width:200px">
+                                                <div style="font-size:11px;color:var(--t3);margin-bottom:6px;text-transform:uppercase;letter-spacing:1px">Entry Reason</div>
+                                                <div style="font-size:13px;color:var(--t1);line-height:1.5">{{ p.entry_info.reason }}</div>
+                                            </div>
+                                            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;flex:2;min-width:300px">
+                                                <div class="indicator-box" v-if="p.entry_info.rsi !== undefined">
+                                                    <div class="label">RSI</div>
+                                                    <div class="value" :class="p.entry_info.rsi > 70 ? 'p-neg' : p.entry_info.rsi < 30 ? 'p-pos' : 't2'">{{ p.entry_info.rsi?.toFixed(1) }}</div>
+                                                </div>
+                                                <div class="indicator-box" v-if="p.entry_info.macd !== undefined">
+                                                    <div class="label">MACD</div>
+                                                    <div class="value" :class="p.entry_info.macd > 0 ? 'p-pos' : 'p-neg'">{{ p.entry_info.macd?.toFixed(6) }}</div>
+                                                </div>
+                                                <div class="indicator-box" v-if="p.entry_info.adx !== undefined">
+                                                    <div class="label">ADX</div>
+                                                    <div class="value">{{ p.entry_info.adx?.toFixed(1) }}</div>
+                                                </div>
+                                                <div class="indicator-box" v-if="p.entry_info.ema_9 !== undefined">
+                                                    <div class="label">EMA 9</div>
+                                                    <div class="value">{{ p.entry_info.ema_9?.toFixed(4) }}</div>
+                                                </div>
+                                                <div class="indicator-box" v-if="p.entry_info.ema_21 !== undefined">
+                                                    <div class="label">EMA 21</div>
+                                                    <div class="value">{{ p.entry_info.ema_21?.toFixed(4) }}</div>
+                                                </div>
+                                                <div class="indicator-box" v-if="p.entry_info.atr !== undefined">
+                                                    <div class="label">ATR</div>
+                                                    <div class="value">{{ p.entry_info.atr?.toFixed(6) }}</div>
+                                                </div>
+                                                <div class="indicator-box" v-if="p.entry_info.stoch_k !== undefined">
+                                                    <div class="label">Stoch %K</div>
+                                                    <div class="value" :class="p.entry_info.stoch_k > 80 ? 'p-neg' : p.entry_info.stoch_k < 20 ? 'p-pos' : 't2'">{{ p.entry_info.stoch_k?.toFixed(1) }}</div>
+                                                </div>
+                                                <div class="indicator-box" v-if="p.entry_info.close !== undefined">
+                                                    <div class="label">Close</div>
+                                                    <div class="value">{{ p.entry_info.close?.toFixed(4) }}</div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </td>
+                                </tr>
+                            </template>
+                            <tr v-if="!filteredOpenPositions.length">
+                                <td colspan="9" style="color:var(--t3);text-align:center">No open positions for selected pairs</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+            <section v-if="tab==='strategies'" class="section-enter">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px">
+                    <h2 style="font-family:var(--font-h);font-size:20px">Trading Strategies</h2><button
+                        class="btn btn-accent" @click="showCustomModal=true">+ Custom Strategy</button>
+                </div>
+                <div style="display:flex;flex-direction:column;gap:12px;margin-bottom:28px">
+                    <div class="strat-card" v-for="s in strategies" :key="s.id">
+                        <div class="info">
+                            <h4>{{ s.name }}</h4>
+                            <p>{{ strategyDesc(s.id) }}</p>
+                        </div><span class="badge" :class="s.enabled?'badge-green':'badge-yellow'">{{ s.enabled ?
+                            'Active' : 'Inactive' }}</span><label class="toggle"><input type="checkbox"
+                                v-model="s.enabled"></label>
+                    </div>
+                </div>
+                <button class="btn btn-accent" @click="saveStrategies">Save Strategy Config</button>
+            </section>
+            <section v-if="tab==='indicators'" class="section-enter">
+                <h2 style="font-family:var(--font-h);font-size:20px;margin-bottom:20px">Real-Time Indicators</h2>
+                <div class="card" style="margin-bottom:16px">
+                    <div style="display:flex;gap:12px;align-items:end;flex-wrap:wrap">
+                        <div class="form-group" style="flex:1;min-width:160px"><label>Symbol</label>
+                            <select v-model="indSymbol">
+                                <option v-for="p in selectedPairs.length ? selectedPairs : allPairs.slice(0,20)" :key="p" :value="p">{{ p }}</option>
+                            </select>
+                        </div>
+                        <div class="form-group" style="width:120px"><label>Timeframe</label>
+                            <select v-model="indTimeframe">
+                                <option value="1m">1 Min</option>
+                                <option value="5m">5 Min</option>
+                                <option value="15m">15 Min</option>
+                                <option value="1h">1 Hour</option>
+                                <option value="4h">4 Hours</option>
+                                <option value="1d">1 Day</option>
+                            </select>
+                        </div>
+                        <div class="form-group" style="width:80px"><label>Bars</label>
+                            <select v-model.number="indBars">
+                                <option :value="100">100</option>
+                                <option :value="200">200</option>
+                                <option :value="500">500</option>
+                            </select>
+                        </div>
+                        <button class="btn btn-accent" @click="computeIndicators" :disabled="computingInd">{{ computingInd ? 'Computing...' : '\u26A1 Compute' }}</button>
+                    </div>
+                </div>
+                <div v-if="indComputed" style="margin-bottom:16px">
+                    <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
+                        <span style="font-size:16px;font-weight:500">{{ indComputed.symbol }}</span>
+                        <span style="color:var(--t3);font-size:12px">{{ indComputed.timeframe }} \u00B7 {{ indComputed.bars }} bars</span>
+                        <span class="badge" :class="indComputed.overall.includes('BUY') ? 'badge-green' : indComputed.overall.includes('SELL') ? 'badge-red' : 'badge-accent'" style="font-size:13px;padding:4px 12px">{{ indComputed.overall }}</span>
+                    </div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:16px">
+                        <div class="card">
+                            <h3 style="font-size:12px;color:var(--t3);margin-bottom:10px">Trend</h3>
+                            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+                                <div class="indicator-box"><div class="label">EMA 9</div><div class="value">{{ indComputed.indicators.ema_9?.toFixed(4) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">EMA 21</div><div class="value">{{ indComputed.indicators.ema_21?.toFixed(4) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">EMA 50</div><div class="value">{{ indComputed.indicators.ema_50?.toFixed(4) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">EMA 200</div><div class="value">{{ indComputed.indicators.ema_200?.toFixed(4) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">SMA 20</div><div class="value">{{ indComputed.indicators.sma_20?.toFixed(4) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">SuperTrend</div><div class="value" :class="indComputed.indicators.supertrend_dir===1?'p-pos':'p-neg'">{{ indComputed.indicators.supertrend?.toFixed(4) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">PSAR</div><div class="value">{{ indComputed.indicators.psar?.toFixed(4) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">ADX</div><div class="value" :class="indComputed.indicators.adx>25?'p-pos':'t2'">{{ indComputed.indicators.adx?.toFixed(1) || '\u2014' }}</div></div>
+                            </div>
+                        </div>
+                        <div class="card">
+                            <h3 style="font-size:12px;color:var(--t3);margin-bottom:10px">Momentum</h3>
+                            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+                                <div class="indicator-box"><div class="label">RSI 14</div><div class="value" :class="indComputed.indicators.rsi>70?'p-neg':indComputed.indicators.rsi<30?'p-pos':'t2'">{{ indComputed.indicators.rsi?.toFixed(1) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">RSI 7</div><div class="value" :class="indComputed.indicators.rsi_7>70?'p-neg':indComputed.indicators.rsi_7<30?'p-pos':'t2'">{{ indComputed.indicators.rsi_7?.toFixed(1) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">MACD Hist</div><div class="value" :class="indComputed.indicators.macd_hist>0?'p-pos':'p-neg'">{{ indComputed.indicators.macd_hist?.toFixed(4) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">Stoch %K</div><div class="value" :class="indComputed.indicators.stoch_k>80?'p-neg':indComputed.indicators.stoch_k<20?'p-pos':'t2'">{{ indComputed.indicators.stoch_k?.toFixed(1) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">MFI</div><div class="value" :class="indComputed.indicators.mfi>80?'p-neg':indComputed.indicators.mfi<20?'p-pos':'t2'">{{ indComputed.indicators.mfi?.toFixed(1) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">CCI</div><div class="value">{{ indComputed.indicators.cci?.toFixed(0) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">Williams %R</div><div class="value">{{ indComputed.indicators.willr?.toFixed(1) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">ROC</div><div class="value" :class="indComputed.indicators.roc>0?'p-pos':'p-neg'">{{ indComputed.indicators.roc?.toFixed(2) || '\u2014' }}%</div></div>
+                            </div>
+                        </div>
+                        <div class="card">
+                            <h3 style="font-size:12px;color:var(--t3);margin-bottom:10px">Volatility &amp; Volume</h3>
+                            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+                                <div class="indicator-box"><div class="label">ATR</div><div class="value">{{ indComputed.indicators.atr?.toFixed(6) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">BB Upper</div><div class="value">{{ indComputed.indicators.bb_upper?.toFixed(4) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">BB Middle</div><div class="value">{{ indComputed.indicators.bb_middle?.toFixed(4) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">BB Lower</div><div class="value">{{ indComputed.indicators.bb_lower?.toFixed(4) || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">Volume</div><div class="value">{{ indComputed.indicators.volume?.toLocaleString() || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">Vol SMA</div><div class="value">{{ indComputed.indicators.volume_sma?.toLocaleString() || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">OBV</div><div class="value">{{ indComputed.indicators.obv?.toLocaleString() || '\u2014' }}</div></div>
+                                <div class="indicator-box"><div class="label">TRIX</div><div class="value">{{ indComputed.indicators.trix?.toFixed(4) || '\u2014' }}</div></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="card">
+                        <h3 style="font-size:13px;margin-bottom:10px">Active Signals</h3>
+                        <div v-if="indComputed.signals.length" style="display:flex;flex-wrap:wrap;gap:8px">
+                            <span v-for="(s,i) in indComputed.signals" :key="i" class="badge" :class="s.dir==='buy'?'badge-green':s.dir==='sell'?'badge-red':'badge-accent'" style="font-size:11px;padding:4px 10px">{{ s.dir==='buy'?'\u2191':s.dir==='sell'?'\u2193':'\u2013'}} {{ s.text }}</span>
+                        </div>
+                        <div v-else style="color:var(--t3);font-size:12px;padding:12px 0">No signals detected for current timeframe.</div>
+                    </div>
+                </div>
+                <div v-if="!indComputed && !computingInd" class="card" style="text-align:center;padding:60px 20px;color:var(--t3)">
+                    <div style="font-size:32px;margin-bottom:12px">&#9670;</div>
+                    <div>Select a symbol and click Compute to see real-time indicator values</div>
+                </div>
+                <div v-if="computingInd" style="text-align:center;padding:40px;color:var(--t3)">Computing indicators for {{ indSymbol }}...</div>
+            </section>
+            <section v-if="tab==='risk'" class="section-enter">
+                <h2 style="font-family:var(--font-h);font-size:20px;margin-bottom:20px">Risk Management</h2>
+                <div class="grid-2">
+                    <div class="card">
+                        <h3>Position Sizing</h3>
+                        <div class="form-group"><label>Max Risk Per Trade (%)</label><input type="number"
+                                v-model.number="risk.max_risk_per_trade" step="0.1" min="0.1" max="10"></div>
+                        <div class="form-group"><label>Risk / Reward Ratio</label><input type="number"
+                                v-model.number="risk.risk_reward_ratio" step="0.1" min="1" max="10"></div>
+                        <div class="form-group"><label>SL ATR Multiplier</label><input type="number"
+                                v-model.number="risk.sl_atr_multiplier" step="0.1" min="0.5" max="5"></div>
+                    </div>
+                    <div class="card">
+                        <h3>Loss Limits</h3>
+                        <div class="form-group"><label>Daily Loss Limit (%)</label><input type="number"
+                                v-model.number="risk.daily_loss_limit" step="0.5" min="1" max="20"></div>
+                        <div class="form-group"><label>Max Drawdown (%)</label><input type="number"
+                                v-model.number="risk.max_drawdown" step="1" min="5" max="50"></div>
+                        <div class="form-group"><label>Max Open Trades</label><input type="number"
+                                v-model.number="risk.max_open_trades" step="1" min="1" max="20"></div>
+                    </div>
+                </div>
+                <div class="card" style="margin-top:16px">
+                    <h3>Trailing Stop</h3>
+                    <div class="form-row">
+                        <div class="form-group"><label class="toggle"><input type="checkbox"
+                                    v-model="risk.use_trailing_stop"> Enable Trailing Stop</label></div>
+                        <div class="form-group"><label>Trailing Stop (%)</label><input type="number"
+                                v-model.number="risk.trailing_stop_pct" step="0.1" min="0.1" max="5"
+                                :disabled="!risk.use_trailing_stop"></div>
+                    </div>
+                </div>
+                <div style="margin-top:16px;display:flex;gap:12px"><button class="btn btn-accent" @click="saveRisk">Save
+                        Risk Config</button><button class="btn" @click="resetRisk">Reset to Default</button></div>
+                <div class="card" style="margin-top:20px">
+                    <h3>Position Size Calculator</h3>
+                    <div class="form-row">
+                        <div class="form-group"><label>Entry Price</label><input type="number"
+                                v-model.number="calcEntry" step="0.01"></div>
+                        <div class="form-group"><label>Stop Loss Price</label><input type="number"
+                                v-model.number="calcSL" step="0.01"></div>
+                    </div>
+                    <div style="margin-top:8px;font-size:12px"><span style="color:var(--t3)">Position Size:</span> <span
+                            style="color:var(--accent);font-size:16px;font-weight:500">{{ calcPositionSize }}</span><span style="color:var(--t3)"> units</span> · <span
+                            style="color:var(--t3)">Risk:</span> <span class="p-neg">{{ calcRiskAmount.toFixed(2) }}</span></div>
+                </div>
+            </section>
+            <section v-if="tab==='trades'" class="section-enter">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px">
+                    <h2 style="font-family:var(--font-h);font-size:20px">Trade History</h2><span
+                        class="badge badge-accent">{{ filteredTradeHistory.length }} trades</span>
+                </div>
+                <div class="card">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Time</th>
+                                <th>Symbol</th>
+                                <th>Side</th>
+                                <th>Entry</th>
+                                <th>PnL</th>
+                                <th>Strategy</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr v-for="(t,i) in filteredTradeHistory" :key="i">
+                                <td style="color:var(--t3)">{{ t.closed_at?.split('T')[1]?.split('.')[0] || '' }}</td>
+                                <td>{{ t.symbol }}</td>
+                                <td><span class="badge" :class="t.side==='buy'?'badge-green':'badge-red'">{{
+                                        t.side.toUpperCase() }}</span></td>
+                                <td>{{ t.entry_price }}</td>
+                                <td :class="t.pnl>=0?'p-pos':'p-neg'">{{ t.pnl.toFixed(4) }}</td>
+                                <td style="color:var(--t3)">{{ t.strategy }}</td>
+                            </tr>
+                            <tr v-if="!filteredTradeHistory.length">
+                                <td colspan="6" style="color:var(--t3);text-align:center;padding:32px">No trades for selected pairs
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+            <section v-if="tab==='settings'" class="section-enter">
+                <h2 style="font-family:var(--font-h);font-size:20px;margin-bottom:20px">Settings</h2>
+                <div class="grid-2">
+                    <div class="card">
+                        <h3>Exchange Connection</h3>
+                        <div class="form-group"><label>Exchange</label><select v-model="exchange">
+                                <option value="binance">Binance</option>
+                                <option value="bybit">Bybit</option>
+                            </select></div>
+                        <div class="form-group"><label>API Key</label><input type="password" v-model="apiKey"
+                                placeholder="Enter API key"></div>
+                        <div class="form-group"><label>API Secret</label><input type="password" v-model="apiSecret"
+                                placeholder="Enter API secret"></div>
+                        <div class="form-row">
+                            <div class="form-group"><label class="toggle"><input type="checkbox" v-model="sandbox">
+                                    Sandbox Mode</label></div>
+                            <div class="form-group"><label>Trading Mode</label><select v-model="tradingMode">
+                                    <option value="spot">Spot</option>
+                                    <option value="futures">Futures</option>
+                                </select></div>
+                        </div>
+                        <div style="display:flex;gap:8px;margin-top:8px"><button class="btn btn-accent"
+                                @click="connectExchange">{{ connected ? 'Reconnect' : 'Connect' }}</button><button
+                                class="btn" @click="validateKeys" :disabled="validating">{{ validating ? 'Validating...'
+                                : 'Validate Keys' }}</button></div><span v-if="connectMsg"
+                            style="margin-top:6px;display:block;font-size:11px" :class="connectOk?'p-pos':'p-neg'">{{
+                            connectMsg }}</span>
+                    </div>
+                    <div class="card">
+                        <h3>Trading Parameters</h3>
+                        <div class="form-group"><label>Daily Profit Target (%)</label><input type="number"
+                                v-model.number="dailyTarget" step="0.5" min="0.5" max="20"></div>
+                        <div class="form-group"><label>Account Mode</label><select v-model="accountMode">
+                                <option value="percentage">Percentage of Capital</option>
+                                <option value="cumulative">Cumulative (Compound)</option>
+                            </select></div>
+                        <div class="form-group"><label>Selected Pairs (blank = auto-scan)</label>
+                            <div class="combobox" @click.stop>
+                                <div class="combobox-tags" @click="comboOpen=!comboOpen;$refs.comboInput?.focus()"><span
+                                        class="combobox-tag" v-for="p in selectedPairs" :key="p">{{ p }}<span
+                                            class="remove" @click.stop="removePair(p)">&times;</span></span><input
+                                        ref="comboInput" class="combobox-input" v-model="comboSearch"
+                                        @input="comboOpen=true" @keydown.enter.prevent="addPairFromSearch"
+                                        @keydown.backspace="comboSearch===''&&selectedPairs.length&&selectedPairs.pop()"
+                                        placeholder="Search pairs..."></div>
+                                <div class="combobox-dropdown" :class="{open:comboOpen&&filteredPairs.length}">
+                                    <div class="combobox-option" v-for="p in filteredPairs.slice(0,50)" :key="p"
+                                        @click.stop="togglePair(p)" :class="{comactive:selectedPairs.includes(p)}"><span
+                                            class="pair-name">{{ p }}</span><span class="pair-quote">USDT</span></div>
+                                    <div class="combobox-count" v-if="filteredPairs.length>50">Showing 50 of {{
+                                        filteredPairs.length }} pairs</div>
+                                </div>
+                            </div>
+                        </div><button class="btn btn-accent" @click="saveSettings" style="margin-top:8px">Save
+                            Settings</button> <button class="btn" @click="scanPairs" style="margin-top:8px">Scan
+                            Pairs Now</button>
+                    </div>
+                </div>
+                <div class="card" style="margin-top:16px">
+                    <h3>Telegram Notifications</h3>
+                    <div class="grid-2">
+                        <div>
+                            <div class="form-group"><label>Bot Token</label><input type="password" v-model="tgBotToken"
+                                    placeholder="Enter Telegram bot token"></div>
+                            <div class="form-group"><label>Chat ID</label><input type="text" v-model="tgChatId"
+                                    placeholder="Enter chat ID or group ID"></div>
+                            <div style="display:flex;gap:8px;margin-top:8px">
+                                <label class="toggle"><input type="checkbox" v-model="tgEnabled"> Enable Notifications</label>
+                            </div>
+                        </div>
+                        <div>
+                            <div style="font-size:12px;color:var(--t3);margin-bottom:12px">
+                                <p style="margin-bottom:8px">Send trade signals to Telegram when positions open/close.</p>
+                                <p style="margin-bottom:8px"><b>How to get your Chat ID:</b></p>
+                                <ol style="padding-left:16px;line-height:1.8">
+                                    <li>Create a bot via @BotFather on Telegram</li>
+                                    <li>Send any message to your bot</li>
+                                    <li>Visit <code style="color:var(--accent)">https://api.telegram.org/bot&lt;TOKEN&gt;/getUpdates</code></li>
+                                    <li>Find your chat ID in the response</li>
+                                </ol>
+                            </div>
+                            <div style="display:flex;gap:8px;margin-top:8px">
+                                <button class="btn btn-accent" @click="saveTelegram" :disabled="savingTelegram">
+                                    {{ savingTelegram ? 'Saving...' : 'Save Telegram' }}
+                                </button>
+                                <button class="btn" @click="testTelegram" :disabled="testingTelegram">
+                                    {{ testingTelegram ? 'Sending...' : 'Send Test' }}
+                                </button>
+                            </div>
+                            <span v-if="tgStatus" style="margin-top:6px;display:block;font-size:11px"
+                                :class="tgStatusOk?'p-pos':'p-neg'">{{ tgStatus }}</span>
+                        </div>
+                    </div>
+                </div>
+            </section>
+        </main>
+        <div class="modal-overlay" v-if="showCustomModal" @click.self="showCustomModal=false">
+            <div class="modal">
+                <h2>Build Custom Strategy</h2>
+                <div class="form-group"><label>Strategy Name</label><input v-model="customName"
+                        placeholder="My Scalping Strategy"></div>
+                <h3 style="font-size:13px;margin:16px 0 10px;color:var(--green)">Buy Conditions</h3>
+                <div v-for="(c,i) in customBuy" :key="'b'+i" class="form-row" style="align-items:end">
+                    <div class="form-group"><label>Indicator</label><select v-model="c.indicator">
+                            <option v-for="ind in indicators" :key="ind.key" :value="ind.key">{{ ind.name }}</option>
+                        </select></div>
+                    <div class="form-group"><label>Operator</label><select v-model="c.operator">
+                            <option value=">">&gt;</option>
+                            <option value="<">&lt;</option>
+                            <option value=">=">&ge;</option>
+                            <option value="<=">&le;</option>
+                            <option value="cross_above">Cross Above</option>
+                            <option value="cross_below">Cross Below</option>
+                        </select></div>
+                    <div class="form-group"><label>Value</label><input type="number" v-model.number="c.value"
+                            step="0.1"></div><button class="btn btn-red btn-sm"
+                        @click="customBuy.splice(i,1)">✕</button>
+                </div>
+                <button class="btn btn-sm" @click="customBuy.push({indicator:'rsi',operator:'<',value:50})"
+                    style="margin-bottom:16px">+ Add Buy Condition</button>
+                <h3 style="font-size:13px;margin:16px 0 10px;color:var(--red)">Sell Conditions</h3>
+                <div v-for="(c,i) in customSell" :key="'s'+i" class="form-row" style="align-items:end">
+                    <div class="form-group"><label>Indicator</label><select v-model="c.indicator">
+                            <option v-for="ind in indicators" :key="ind.key" :value="ind.key">{{ ind.name }}</option>
+                        </select></div>
+                    <div class="form-group"><label>Operator</label><select v-model="c.operator">
+                            <option value=">">&gt;</option>
+                            <option value="<">&lt;</option>
+                            <option value=">=">&ge;</option>
+                            <option value="<=">&le;</option>
+                            <option value="cross_above">Cross Above</option>
+                            <option value="cross_below">Cross Below</option>
+                        </select></div>
+                    <div class="form-group"><label>Value</label><input type="number" v-model.number="c.value"
+                            step="0.1"></div><button class="btn btn-red btn-sm"
+                        @click="customSell.splice(i,1)">✕</button>
+                </div>
+                <button class="btn btn-sm" @click="customSell.push({indicator:'rsi',operator:'>',value:70})"
+                    style="margin-bottom:16px">+ Add Sell Condition</button>
+                <div style="display:flex;gap:12px;margin-top:20px"><button class="btn btn-accent"
+                        @click="submitCustomStrategy">Save Strategy</button><button class="btn"
+                        @click="showCustomModal=false">Cancel</button></div>
+            </div>
+        </div>
+        <div class="modal-overlay" v-if="showAnalysis" @click.self="showAnalysis=false">
+            <div class="modal analysis-modal">
+                <div class="analysis-header">
+                    <h2 v-if="analysisData">{{ analysisData.symbol }} Analysis</h2>
+                    <span v-if="analysisData" class="rec-badge"
+                        :class="'rec-'+analysisData.recommendation.toLowerCase()">{{ analysisData.recommendation
+                        }}</span>
+                    <button class="btn btn-sm" @click="showAnalysis=false">✕</button>
+                </div>
+                <div v-if="analyzing" style="text-align:center;padding:40px;color:var(--t3)">
+                    <span class="pulse" style="font-size:14px">Analyzing {{ analyzing }}...</span>
+                </div>
+                <div v-if="analysisData && !analyzing">
+                    <div style="display:flex;gap:16px;margin-bottom:16px;font-size:12px">
+                        <span>Price: <b style="color:var(--accent)">{{ analysisData.price?.toFixed(4) }}</b></span>
+                        <span>24h: <b :class="analysisData.change_24h>=0?'p-pos':'p-neg'">{{
+                                analysisData.change_24h?.toFixed(2) }}%</b></span>
+                        <span>Vol: <b style="color:var(--t2)">{{ analysisData.volume?.toFixed(0) }}</b></span>
+                    </div>
+                    <div class="indicator-grid">
+                        <div class="indicator-box">
+                            <div class="label">RSI</div>
+                            <div class="value" :class="analysisData.rsi>70?'p-neg':analysisData.rsi<30?'p-pos':'t2'">{{
+                                analysisData.rsi?.toFixed(1) }}</div>
+                        </div>
+                        <div class="indicator-box">
+                            <div class="label">MACD</div>
+                            <div class="value" :class="analysisData.macd_hist>0?'p-pos':'p-neg'">{{
+                                analysisData.macd_hist?.toFixed(4) }}</div>
+                        </div>
+                        <div class="indicator-box">
+                            <div class="label">ADX</div>
+                            <div class="value">{{ analysisData.adx?.toFixed(1) }}</div>
+                        </div>
+                        <div class="indicator-box">
+                            <div class="label">EMA20</div>
+                            <div class="value">{{ analysisData.ema20?.toFixed(2) }}</div>
+                        </div>
+                        <div class="indicator-box">
+                            <div class="label">EMA50</div>
+                            <div class="value">{{ analysisData.ema50?.toFixed(2) }}</div>
+                        </div>
+                        <div class="indicator-box">
+                            <div class="label">ATR</div>
+                            <div class="value">{{ analysisData.atr?.toFixed(4) }}</div>
+                        </div>
+                        <div class="indicator-box">
+                            <div class="label">BB Upper</div>
+                            <div class="value">{{ analysisData.bb_upper?.toFixed(2) }}</div>
+                        </div>
+                        <div class="indicator-box">
+                            <div class="label">BB Lower</div>
+                            <div class="value">{{ analysisData.bb_lower?.toFixed(2) }}</div>
+                        </div>
+                        <div class="indicator-box">
+                            <div class="label">24h High/Low</div>
+                            <div class="value" style="font-size:12px">{{ analysisData.high_24h?.toFixed(2) }} / {{
+                                analysisData.low_24h?.toFixed(2) }}</div>
+                        </div>
+                    </div>
+                    <h3 style="font-size:13px;margin-bottom:10px">Signals</h3>
+                    <ul class="signals-list">
+                        <li v-for="s in analysisData.signals" :key="s">
+                            <span
+                                :style="s.toLowerCase().includes('bullish')||s.toLowerCase().includes('buy')?'color:var(--green)':s.toLowerCase().includes('bearish')||s.toLowerCase().includes('sell')?'color:var(--red)':'color:var(--yellow)'">{{
+                                s.toLowerCase().includes('buy')||s.toLowerCase().includes('bullish')?'\u2191':s.toLowerCase().includes('sell')||s.toLowerCase().includes('bearish')?'\u2193':'-'
+                                }}</span>
+                            {{ s }}
+                        </li>
+                        <li v-if="!analysisData.signals?.length" style="color:var(--t3)">No signals detected</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+        <script>
+            const { createApp, ref, computed, onMounted, nextTick } = Vue;
+            const app = createApp({
+                setup() {
+                    const tab = ref('dashboard'), running = ref(false), connected = ref(false), sandbox = ref(false), tradingMode = ref('spot'), accountMode = ref('percentage'), exchange = ref('binance'), balance = ref(0), dailyPnl = ref(0), totalPnl = ref(0), winRate = ref(0), dailyTarget = ref(2), openPositions = ref([]), tradeHistory = ref([]), allocations = ref([]), pnlHistory = ref([]), strategies = ref([]), indicators = ref([]), risk = ref({ max_risk_per_trade: 1, daily_loss_limit: 3, max_drawdown: 10, max_open_trades: 5, use_trailing_stop: true, trailing_stop_pct: 0.3, risk_reward_ratio: 2, sl_atr_multiplier: 1.5 });
+                    const apiKey = ref(''), apiSecret = ref(''), connectMsg = ref(''), connectOk = ref(false), pairsInput = ref(''), validating = ref(false);
+                    const selectedPairs = ref([]), comboSearch = ref(''), comboOpen = ref(false), allPairs = ref([]);
+                    const indSymbol = ref('BTCUSDT'), indTimeframe = ref('15m'), indBars = ref(200), indComputed = ref(null), computingInd = ref(false);
+                    const expandedPosition = ref(null);
+                    const tgBotToken = ref(''), tgChatId = ref(''), tgEnabled = ref(false), savingTelegram = ref(false), testingTelegram = ref(false), tgStatus = ref(''), tgStatusOk = ref(false);
+                    const toastMsg = ref(''), toastType = ref('success'); let toastTimer = null;
+                    function showToast(msg, type = 'success') { toastMsg.value = msg; toastType.value = type; clearTimeout(toastTimer); toastTimer = setTimeout(() => { toastMsg.value = '' }, 3000) }
+                    const showCustomModal = ref(false), customName = ref(''), customBuy = ref([{ indicator: 'rsi', operator: '<', value: 50 }]), customSell = ref([{ indicator: 'rsi', operator: '>', value: 70 }]);
+                    const showAnalysis = ref(false), analysisData = ref(null), analyzing = ref('');
+                    async function analyzeCoin(sym) { showAnalysis.value = true; analyzing.value = sym; analysisData.value = null; try { const d = await api('/api/analyze/' + sym); if (d.ok) { analysisData.value = d; showToast('Analysis complete for ' + sym) } else { showToast('Analysis failed: ' + (d.error || 'Unknown'), 'error'); showAnalysis.value = false } } catch (e) { showToast('Analysis error: ' + e.message, 'error'); showAnalysis.value = false } analyzing.value = '' }
+                    const calcEntry = ref(0), calcSL = ref(0); let pnlChart = null;
+                    const calcRiskAmount = computed(() => balance.value * risk.value.max_risk_per_trade / 100);
+                    const calcPositionSize = computed(() => { const d = Math.abs(calcEntry.value - calcSL.value); return d > 0 ? (calcRiskAmount.value / d).toFixed(4) : '0' });
+                    const filteredPairs = computed(() => { const q = comboSearch.value.toUpperCase(); return allPairs.value.filter(p => !selectedPairs.value.includes(p) && (q === '' || p.includes(q))) });
+                    function togglePair(p) { if (selectedPairs.value.includes(p)) selectedPairs.value = selectedPairs.value.filter(x => x !== p); else selectedPairs.value.push(p); comboSearch.value = '' }
+                    function removePair(p) { selectedPairs.value = selectedPairs.value.filter(x => x !== p) }
+                    function addPairFromSearch() { if (filteredPairs.value.length) { togglePair(filteredPairs.value[0]) } }
+                    async function loadPairs() { try { const d = await api('/api/pairs'); if (d.ok) { allPairs.value = d.pairs } } catch (e) { } }
+                    const filteredOpenPositions = computed(() => { if (!selectedPairs.value.length) return openPositions.value; return openPositions.value.filter(p => selectedPairs.value.includes(p.symbol)); });
+                    const filteredTradeHistory = computed(() => { const list = tradeHistory.value.slice().reverse(); if (!selectedPairs.value.length) return list; return list.filter(t => selectedPairs.value.includes(t.symbol)); });
+                    const filteredAllocations = computed(() => { if (!selectedPairs.value.length) return allocations.value; return allocations.value.filter(a => selectedPairs.value.includes(a.symbol)); });
+                    const stratDescs = { ema_cross: 'Fast/slow EMA crossover for trend entries.', rsi_reversion: 'RSI oversold/overbought + Bollinger Band.', macd_momentum: 'MACD histogram zero-line crossover.', vwap_pullback: 'Price pullback to VWAP with EMA confirmation.', multi_layer: 'RSI + EMA trend + ATR volatility filter.', supertrend_momentum: 'SuperTrend direction flip signals.', ichimoku_cloud: 'Tenkan/Kijun cross + cloud break.', donchian_breakout: 'Price breakout on Donchian Channel.', adx_trend: 'ADX strength + DI directional filter.' };
+                    const strategyDesc = id => stratDescs[id] || 'Custom user-defined strategy.';
+                    async function api(u, m = 'GET', b = null) { const o = { method: m, headers: { 'Content-Type': 'application/json' } }; if (b) o.body = JSON.stringify(b); return (await fetch(u, o)).json() }
+                    async function loadStatus() { const d = await api('/api/status'); running.value = d.running; connected.value = d.connected; exchange.value = d.saved_exchange || d.exchange_id; sandbox.value = d.saved_sandbox ?? d.sandbox; tradingMode.value = d.saved_trading_mode || d.trading_mode; accountMode.value = d.account_mode; balance.value = d.balance; dailyPnl.value = d.daily_pnl; totalPnl.value = d.total_pnl; winRate.value = d.wins + d.losses > 0 ? Math.round(d.wins / (d.wins + d.losses) * 100) : 0; openPositions.value = d.open_positions; tradeHistory.value = d.trade_history; strategies.value = d.strategies; risk.value = d.risk; dailyTarget.value = d.daily_target_pct; allocations.value = d.coin_allocations; pnlHistory.value = d.pnl_history; pairsInput.value = (d.selected_pairs || []).join(', '); selectedPairs.value = d.selected_pairs || []; tgEnabled.value = d.telegram_enabled || false; tgChatId.value = d.telegram_chat_id || ''; if (d.telegram_token_set) tgBotToken.value = '••••••••'; nextTick(() => updateChart()) }
+                    async function loadIndicators() { indicators.value = await api('/api/indicators') }
+                    async function loadTelegramSettings() { try { const d = await api('/api/settings/telegram'); if (d.ok) { tgEnabled.value = d.enabled; tgBotToken.value = d.bot_token ? '••••••••' : ''; tgChatId.value = d.chat_id; } } catch (e) { } }
+                    async function connectExchange() { const d = await api('/api/connect', 'POST', { exchange: exchange.value, api_key: apiKey.value, api_secret: apiSecret.value, sandbox: sandbox.value, trading_mode: tradingMode.value }); connectOk.value = d.ok; connectMsg.value = d.ok ? `Connected \u00B7 $${d.balance}` : d.error; if (d.ok) { connected.value = true; balance.value = d.balance } }
+                    async function validateKeys() { if (!apiKey.value || !apiSecret.value) { showToast('Enter API key and secret first', 'error'); return } validating.value = true; connectMsg.value = ''; try { const d = await api('/api/settings/validate', 'POST', { exchange: exchange.value, api_key: apiKey.value, api_secret: apiSecret.value, sandbox: sandbox.value, trading_mode: tradingMode.value }); connectOk.value = d.ok; connectMsg.value = d.ok ? `Valid \u00B7 Balance: $${d.balance?.total?.toFixed(2) || 'N/A'}` : d.error; showToast(d.ok ? 'API keys are valid!' : 'Validation failed: ' + d.error, d.ok ? 'success' : 'error') } catch (e) { showToast('Validation error: ' + e.message, 'error'); connectOk.value = false } validating.value = false }
+                    async function toggleBot() { if (running.value) { await api('/api/bot/stop', 'POST'); running.value = false } else { await api('/api/bot/start', 'POST'); running.value = true } }
+                    async function saveStrategies() { const d = await api('/api/strategies', 'POST', { strategies: strategies.value }); if (d.ok) { showToast('Strategies saved & running!'); setTimeout(() => { tab.value = 'dashboard' }, 2000) } else { showToast('Failed to save strategies', 'error') } }
+                    async function saveRisk() { const d = await api('/api/risk', 'POST', risk.value); if (d.ok) showToast('Risk config saved!'); else showToast('Failed to save risk config', 'error') }
+                    function resetRisk() { risk.value = { max_risk_per_trade: 1, daily_loss_limit: 3, max_drawdown: 10, max_open_trades: 5, use_trailing_stop: true, trailing_stop_pct: 0.3, risk_reward_ratio: 2, sl_atr_multiplier: 1.5 } }
+                    async function saveSettings() { const d = await api('/api/settings', 'POST', { exchange: exchange.value, api_key: apiKey.value, api_secret: apiSecret.value, sandbox: sandbox.value, trading_mode: tradingMode.value, daily_target_pct: dailyTarget.value, account_mode: accountMode.value, selected_pairs: selectedPairs.value }); if (d.ok) showToast('Settings saved!'); else showToast('Failed to save settings', 'error') }
+                    async function scanPairs() { const d = await api('/api/scan_pairs', 'POST'); if (d.ok) { allocations.value = d.allocations; pairsInput.value = d.allocations.map(a => a.symbol).join(', ') } }
+                    async function submitCustomStrategy() { const d = await api('/api/custom_strategy', 'POST', { name: customName.value || 'Custom', buy_conditions: customBuy.value, sell_conditions: customSell.value }); if (d.ok) { showToast('Custom strategy saved!'); showCustomModal.value = false; await loadStatus() } else showToast('Failed to save strategy', 'error') }
+                    async function computeIndicators() { computingInd.value = true; indComputed.value = null; try { const d = await api('/api/indicators/compute', 'POST', { symbol: indSymbol.value, timeframe: indTimeframe.value, bars: indBars.value }); if (d.ok) { indComputed.value = d; showToast('Indicators computed for ' + d.symbol) } else { showToast('Compute failed: ' + (d.error || 'Unknown'), 'error') } } catch (e) { showToast('Error: ' + e.message, 'error') } computingInd.value = false }
+                    async function saveTelegram() { savingTelegram.value = true; tgStatus.value = ''; try { const d = await api('/api/settings/telegram', 'POST', { bot_token: tgBotToken.value === '••••••••' ? '' : tgBotToken.value, chat_id: tgChatId.value, enabled: tgEnabled.value }); tgStatusOk.value = d.ok; tgStatus.value = d.ok ? 'Telegram settings saved!' : (d.error || 'Save failed'); } catch (e) { tgStatusOk.value = false; tgStatus.value = 'Error: ' + e.message; } savingTelegram.value = false; }
+                    async function testTelegram() { if (!tgBotToken.value || tgBotToken.value === '••••••••' || !tgChatId.value) { tgStatusOk.value = false; tgStatus.value = 'Enter bot token and chat ID first'; return; } testingTelegram.value = true; tgStatus.value = ''; try { const d = await api('/api/telegram/test', 'POST', { bot_token: tgBotToken.value, chat_id: tgChatId.value }); tgStatusOk.value = d.ok; tgStatus.value = d.ok ? 'Test message sent! Check your Telegram.' : (d.error || 'Send failed'); } catch (e) { tgStatusOk.value = false; tgStatus.value = 'Error: ' + e.message; } testingTelegram.value = false; }
+                    function initChart() { const ctx = document.getElementById('pnlChart'); if (!ctx) return; pnlChart = new Chart(ctx, { type: 'line', data: { labels: [], datasets: [{ label: 'PnL ($)', data: [], borderColor: '#00e5c7', backgroundColor: 'rgba(0,229,199,0.08)', borderWidth: 2, fill: true, tension: 0.3, pointRadius: 2 }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: '#1a1a1a' }, ticks: { color: '#5a5a5a', font: { size: 9, family: 'DM Mono' } } }, y: { grid: { color: '#1a1a1a' }, ticks: { color: '#5a5a5a', font: { size: 9, family: 'DM Mono' } } } } } }) }
+                    function updateChart() { if (!pnlChart) return; const d = pnlHistory.value; pnlChart.data.labels = d.map(p => p.time); pnlChart.data.datasets[0].data = d.map(p => p.cum_pnl); const last = d.length ? d[d.length - 1].cum_pnl : 0; pnlChart.data.datasets[0].borderColor = last >= 0 ? '#00e676' : '#ff3b5c'; pnlChart.data.datasets[0].backgroundColor = last >= 0 ? 'rgba(0,230,118,0.06)' : 'rgba(255,59,92,0.06)'; pnlChart.update('none') }
+                    function initSocket() { const s = io(); s.on('state_update', d => { running.value = d.running ?? running.value; connected.value = d.connected ?? connected.value; if (d.balance !== undefined) balance.value = d.balance; if (d.daily_pnl !== undefined) dailyPnl.value = d.daily_pnl; if (d.total_pnl !== undefined) totalPnl.value = d.total_pnl; if (d.win_rate !== undefined) winRate.value = d.win_rate; if (d.open_positions) openPositions.value = d.open_positions; if (d.pnl_history) { pnlHistory.value = d.pnl_history; updateChart() } if (d.coin_allocations) allocations.value = d.coin_allocations }); s.on('trade_opened', p => { if (!openPositions.value.find(x => x.id === p.id)) openPositions.value.push(p) }); s.on('trade_closed', t => { tradeHistory.value.push(t); openPositions.value = openPositions.value.filter(x => x.id !== t.id) }) }
+                    onMounted(async () => { await loadStatus(); await loadIndicators(); await loadPairs(); await loadTelegramSettings(); await nextTick(); initChart(); updateChart(); initSocket(); document.addEventListener('click', () => { comboOpen.value = false }) });
+                    return { tab, running, connected, sandbox, tradingMode, accountMode, exchange, balance, dailyPnl, totalPnl, winRate, dailyTarget, openPositions, tradeHistory, allocations, pnlHistory, strategies, indicators, risk, apiKey, apiSecret, connectMsg, connectOk, pairsInput, validating, selectedPairs, comboSearch, comboOpen, allPairs, filteredPairs, togglePair, removePair, addPairFromSearch, indSymbol, indTimeframe, indBars, indComputed, computingInd, computeIndicators, showCustomModal, customName, customBuy, customSell, calcEntry, calcSL, calcRiskAmount, calcPositionSize, strategyDesc, connectExchange, validateKeys, toggleBot, saveStrategies, saveRisk, resetRisk, saveSettings, scanPairs, submitCustomStrategy, toastMsg, toastType, showAnalysis, analysisData, analyzing, analyzeCoin, filteredOpenPositions, filteredTradeHistory, filteredAllocations, expandedPosition, tgBotToken, tgChatId, tgEnabled, savingTelegram, testingTelegram, tgStatus, tgStatusOk, saveTelegram, testTelegram }
+                }
+            });
+            app.mount('#app');
+        </script>
+        {% endraw %}
+</body>
+
+</html>
