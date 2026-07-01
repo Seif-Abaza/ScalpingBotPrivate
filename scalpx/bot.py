@@ -120,6 +120,8 @@ class ScalpingBot:
             "selected_pairs": [],
             "pnl_history": [],
             "coin_allocations": [],
+            "suspended": False,
+            "trading_timeframe": "1m",
         }
 
     def connect(
@@ -176,6 +178,16 @@ class ScalpingBot:
         self.state["running"] = False
         log.info("Bot stopped")
 
+    def suspend(self):
+        self.state["suspended"] = True
+        log.info("Bot suspended — monitoring open positions")
+        self._emit("state_update", {"suspended": True, "running": self._running})
+
+    def resume(self):
+        self.state["suspended"] = False
+        log.info("Bot resumed — scanning for entries")
+        self._emit("state_update", {"suspended": False, "running": self._running})
+
     def _loop(self):
         while self._running:
             try:
@@ -198,7 +210,7 @@ class ScalpingBot:
             )
             self.state["coin_allocations"] = allocs
             self._save_allocations(allocs)
-        if self.rm.can_open(self.state):
+        if not self.state.get("suspended", False) and self.rm.can_open(self.state):
             for sym in list(self.state["selected_pairs"]):
                 if not self._running:
                     break
@@ -209,15 +221,17 @@ class ScalpingBot:
         self._emit_state()
 
     def _scan_pair(self, symbol):
-        df = self.em.fetch_ohlcv(symbol, "1m", 200)
+        df = self.em.fetch_ohlcv(symbol, self.state.get("trading_timeframe", "1m"), 200)
         if df is None or len(df) < 55:
             return
         df = self.ind.compute(df)
         for strat in self.strategies:
             sig = strat.signal(df)
-            if sig == "BUY":
+            # Handle both SignalResult objects and plain strings
+            direction = sig.direction.value if hasattr(sig, 'direction') else str(sig)
+            if direction == "BUY":
                 self._open_position(symbol, "buy", df, strat.name)
-            elif sig == "SELL":
+            elif direction == "SELL":
                 opened = [
                     p
                     for p in self.state["open_positions"]
@@ -254,6 +268,7 @@ class ScalpingBot:
             )
         except Exception as e:
             log.error("Order failed %s %s: %s", side, symbol, e)
+            self._emit("bot_error", {"message": f"Order failed {side} {symbol}: {str(e)}"})
             return
 
         entry_info = _build_entry_info(df, side, strat_name)
@@ -443,5 +458,7 @@ class ScalpingBot:
                 "pnl_history": self.state["pnl_history"][-60:],
                 "coin_allocations": self.state["coin_allocations"],
                 "selected_pairs": self.state["selected_pairs"],
+                "suspended": self.state.get("suspended", False),
+                "trading_timeframe": self.state.get("trading_timeframe", "1m"),
             },
         )

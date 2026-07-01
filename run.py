@@ -11,6 +11,8 @@ from scalpx.indicators import IndicatorEngine
 from scalpx.bot import ScalpingBot
 from scalpx.exchange import validate_exchange_keys
 from scalpx.telegram import TelegramNotifier
+from scalpx.backtest import BacktestEngine, BacktestTimeoutError
+from scalpx.risk import RiskManager
 
 logging.basicConfig(
     level=logging.INFO,
@@ -19,7 +21,7 @@ logging.basicConfig(
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = FLASK_SECRET
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading", ping_timeout=5, ping_interval=10)
 init_db()
 
 
@@ -157,6 +159,10 @@ def api_status():
             "telegram_enabled": bot.tg.enabled if bot.tg else False,
             "telegram_chat_id": bot.tg.chat_id if bot.tg else "",
             "telegram_token_set": bool(bot.tg.bot_token) if bot.tg else False,
+            "trading_timeframe": saved.get("trading_timeframe", bot.state.get("trading_timeframe", "1m")),
+            "tcp_pairs": saved.get("tcp_pairs", []),
+            "tcp_strategies": saved.get("tcp_strategies", []),
+            "suspended": bot.state.get("suspended", False),
         }
     )
 
@@ -201,8 +207,28 @@ def api_connect():
 def api_bot_start():
     if not bot.state["connected"]:
         return jsonify({"ok": False, "error": "Not connected"}), 400
+    d = request.json or {}
     try:
-        bot.configure(_get_strategies(), _get_risk())
+        # Apply optional overrides from the TCP panel
+        timeframe = d.get("timeframe")
+        pairs = d.get("pairs")
+        strategy_ids = d.get("strategies")
+
+        if timeframe:
+            bot.state["trading_timeframe"] = timeframe
+        if pairs:
+            bot.state["selected_pairs"] = pairs
+
+        # Build strategy list — use request strategies if provided, else DB
+        if strategy_ids:
+            all_strats = _get_strategies()
+            strategies_cfg = [s for s in all_strats if s.get("id") in strategy_ids]
+            if not strategies_cfg:
+                strategies_cfg = _get_strategies()
+        else:
+            strategies_cfg = _get_strategies()
+
+        bot.configure(strategies_cfg, _get_risk())
         bot.start()
         return jsonify({"ok": True})
     except Exception as e:
@@ -212,6 +238,18 @@ def api_bot_start():
 @app.route("/api/bot/stop", methods=["POST"])
 def api_bot_stop():
     bot.stop()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/bot/suspend", methods=["POST"])
+def api_bot_suspend():
+    bot.suspend()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/bot/resume", methods=["POST"])
+def api_bot_resume():
+    bot.resume()
     return jsonify({"ok": True})
 
 
@@ -253,6 +291,8 @@ def api_settings():
     )
     bot.state["account_mode"] = d.get("account_mode", bot.state["account_mode"])
     bot.state["selected_pairs"] = d.get("selected_pairs", bot.state["selected_pairs"])
+    if "trading_timeframe" in d:
+        bot.state["trading_timeframe"] = d["trading_timeframe"]
     _save_settings(
         {
             "exchange": d.get("exchange", bot.state["exchange_id"]),
@@ -263,6 +303,9 @@ def api_settings():
             "daily_target_pct": bot.state["daily_target_pct"],
             "account_mode": bot.state["account_mode"],
             "selected_pairs": bot.state["selected_pairs"],
+            "trading_timeframe": bot.state.get("trading_timeframe", "1m"),
+            "tcp_pairs": d.get("tcp_pairs", []),
+            "tcp_strategies": d.get("tcp_strategies", []),
         }
     )
     return jsonify({"ok": True})
@@ -347,10 +390,10 @@ def api_pairs_selected():
 def api_pairs():
     """Return available USDT trading pairs from the connected exchange."""
     if not bot.em:
-        return jsonify({"ok": False, "error": "Not connected"}), 400
+        return jsonify({"ok": True, "pairs": []})
     try:
         markets = bot.em.load_markets()
-        quote = "USDT" if bot.state["trading_mode"] == "spot" else "USDT"
+        quote = "USDT"
         pairs = sorted(
             [
                 s
@@ -366,7 +409,7 @@ def api_pairs():
 @app.route("/api/indicators/compute", methods=["POST"])
 def api_indicators_compute():
     if not bot.em:
-        return jsonify({"ok": False, "error": "Not connected to exchange"}), 400
+        return jsonify({"ok": False, "error": "Not connected to exchange"})
     d = request.json or {}
     symbol = d.get("symbol", "BTC/USDT")
     timeframe = d.get("timeframe", "15m")
@@ -631,7 +674,7 @@ def api_analyze(symbol):
 @app.route("/api/scan_pairs", methods=["POST"])
 def api_scan_pairs():
     if not bot.pa:
-        return jsonify({"ok": False, "error": "Not connected"}), 400
+        return jsonify({"ok": True, "allocations": [], "error": "Not connected"})
     d = request.json or {}
     force_all = d.get("force_all", False)
     if force_all or not bot.state["selected_pairs"]:
@@ -648,6 +691,64 @@ def api_scan_pairs():
     bot.state["coin_allocations"] = allocs
     bot.state["selected_pairs"] = [a["symbol"] for a in allocs]
     return jsonify({"ok": True, "allocations": allocs})
+
+
+@app.route("/api/trading/backtest", methods=["POST"])
+def api_trading_backtest():
+    if not bot.em:
+        return jsonify({"ok": False, "error": "Not connected to exchange"}), 400
+    d = request.json or {}
+    pairs = d.get("pairs", [])
+    strategies = d.get("strategies", [])
+    timeframe = d.get("timeframe", "15m")
+    limit = d.get("limit", 500)
+
+    if not pairs:
+        return jsonify({"ok": False, "error": "No pairs provided"}), 400
+    if not strategies:
+        return jsonify({"ok": False, "error": "No strategies provided"}), 400
+
+    # Build strategy configs from IDs
+    all_strats = _get_strategies()
+    strategy_cfgs = [s for s in all_strats if s.get("id") in strategies]
+    if not strategy_cfgs:
+        return jsonify({"ok": False, "error": f"No matching strategies found for: {strategies}"}), 400
+
+    try:
+        engine = BacktestEngine(bot.em, bot.ind, RiskManager(_get_risk()))
+        result = engine.run(
+            pairs=pairs,
+            strategy_configs=strategy_cfgs,
+            timeframe=timeframe,
+            limit=limit,
+            timeout_seconds=30,
+        )
+        if not result.get("ok"):
+            return jsonify(result), 400
+        return jsonify(result)
+    except BacktestTimeoutError:
+        return jsonify({"ok": False, "error": "Backtest timed out — try fewer pairs or a higher timeframe"}), 408
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+    except Exception as e:
+        log.error("Backtest error: %s", e, exc_info=True)
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/trading/backtest/history")
+def api_trading_backtest_history():
+    db = SessionLocal()
+    try:
+        from scalpx.models import BacktestResult
+        records = (
+            db.query(BacktestResult)
+            .order_by(BacktestResult.created_at.desc())
+            .limit(20)
+            .all()
+        )
+        return jsonify([r.to_dict() for r in records])
+    finally:
+        db.close()
 
 
 @app.route("/api/custom_strategy", methods=["POST"])
@@ -684,10 +785,10 @@ def api_trades():
     db = SessionLocal()
     try:
         selected = bot.state.get("selected_pairs", [])
-        query = db.query(Trade).order_by(Trade.id.desc()).limit(200)
+        query = db.query(Trade)
         if selected:
             query = query.filter(Trade.symbol.in_(selected))
-        return jsonify([t.to_dict() for t in query.all()])
+        return jsonify([t.to_dict() for t in query.order_by(Trade.id.desc()).limit(200).all()])
     finally:
         db.close()
 

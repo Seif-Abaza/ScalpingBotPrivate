@@ -248,3 +248,34 @@ class CoinAllocation(Base):
             "volume": self.volume,
             "spread": self.spread,
         }
+
+
+class BacktestResult(Base):
+    __tablename__ = "backtest_results"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    pairs_json = Column(Text, nullable=False)          # JSON list of pair strings
+    strategies_json = Column(Text, nullable=False)     # JSON list of strategy IDs
+    timeframe = Column(String(10), nullable=False)
+    limit_candles = Column(Integer, default=500)
+    total_trades = Column(Integer, default=0)
+    win_rate = Column(Float, default=0.0)              # 0.0 – 100.0
+    total_pnl = Column(Float, default=0.0)
+    max_drawdown = Column(Float, default=0.0)          # 0.0 – 100.0
+    sharpe_ratio = Column(Float, default=0.0)
+    skipped_pairs_json = Column(Text, default="[]")
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "pairs": json.loads(self.pairs_json),
+            "strategies": json.loads(self.strategies_json),
+            "timeframe": self.timeframe,
+            "total_trades": self.total_trades,
+            "win_rate": self.win_rate,
+            "total_pnl": self.total_pnl,
+            "max_drawdown": self.max_drawdown,
+            "sharpe_ratio": self.sharpe_ratio,
+            "skipped_pairs": json.loads(self.skipped_pairs_json or "[]"),
+            "timestamp": self.created_at.isoformat() if self.created_at else None,
+        }

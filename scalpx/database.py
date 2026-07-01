@@ -15,7 +15,7 @@ class Base(DeclarativeBase):
 def init_db():
     from scalpx.models import (
         Trade, Position, Strategy, RiskConfig,
-        DailyPnl, BotState, CoinAllocation,
+        DailyPnl, BotState, CoinAllocation, BacktestResult,
     )
     Base.metadata.create_all(bind=engine)
     log.info("Database tables created at %s", DATABASE_URL)

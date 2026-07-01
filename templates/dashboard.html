@@ -34,6 +34,10 @@
                         Mgmt</span></a>
                 <a :class="{active:tab==='trades'}" @click="tab='trades'"><span
                         class="icon">◉</span><span>Trades</span></a>
+                <a :class="{active:tab==='backtest'}" @click="tab='backtest'"><span
+                        class="icon">▤</span><span>Backtest</span></a>
+                <a :class="{active:tab==='scan'}" @click="tab='scan'"><span
+                        class="icon">◈</span><span>Scan</span></a>
                 <a :class="{active:tab==='settings'}" @click="tab='settings'"><span
                         class="icon">⚙</span><span>Settings</span></a>
             </div>
@@ -47,11 +51,87 @@
                 <button class="btn btn-sm" :class="sandbox?'':'btn-red'" @click="sandbox=!sandbox">{{ sandbox ? '🧪 Sandbox' : '🔴 LIVE' }}</button>
                 <button class="btn btn-sm" @click="tradingMode=tradingMode==='spot'?'futures':'spot'">{{ tradingMode === 'spot' ? '◎ Spot' : '⚡ Futures' }}</button>
                 <button class="btn btn-sm" :class="running?'btn-red':'btn-accent'" @click="toggleBot">{{ running ? '■ Stop' : '▶ Start' }}</button>
+                <button class="btn btn-sm" @click="setLayout(layoutMode==='grid'?'stack':'grid')">{{ layoutMode==='grid' ? '⊞ Grid' : '☰ Stack' }}</button>
             </div>
         </header>
-        <main class="main">
+        <main class="main" :class="layoutMode==='stack'?'stack-mode':''">
             <section v-if="tab==='dashboard'" class="section-enter">
-                <div class="metrics">
+                <div class="card" style="margin-bottom:16px">
+                    <h3 style="font-size:13px;margin-bottom:12px">Trading Parameters</h3>
+                    <div class="grid-23" style="gap:12px">
+                        <div class="form-group"><label>Timeframe</label>
+                            <select v-model="tradingTimeframe" :disabled="running">
+                                <option value="1m">1 Min</option>
+                                <option value="5m">5 Min</option>
+                                <option value="15m" selected>15 Min</option>
+                                <option value="1h">1 Hour</option>
+                                <option value="4h">4 Hours</option>
+                                <option value="1d">1 Day</option>
+                            </select>
+                        </div>
+                        <div class="form-group"><label>Daily Target (%)</label><input type="number" v-model.number="dailyTarget" :disabled="running" step="0.5" min="0.5" max="20"></div>
+                        <div class="form-group"><label>Account Mode</label><select v-model="accountMode" :disabled="running">
+                            <option value="percentage">Percentage</option>
+                            <option value="cumulative">Compound</option>
+                        </select></div>
+                        <div class="form-group">
+                            <label>Selected Pairs</label>
+                            <div class="combobox" @click.stop>
+                                <div class="combobox-tags" @click="comboOpen=!comboOpen;$refs.comboInput?.focus()">
+                                    <span class="combobox-tag" v-for="p in selectedPairs" :key="p">{{ p }}
+                                        <span class="remove" @click.stop="removePair(p)">&times;</span>
+                                    </span>
+                                    <input ref="comboInput" class="combobox-input" v-model="comboSearch"
+                                           @input="comboOpen=true" @keydown.enter.prevent="addPairFromSearch"
+                                           @keydown.backspace="comboSearch===''&&selectedPairs.length&&selectedPairs.pop()"
+                                           placeholder="Search pairs...">
+                                </div>
+                                <div class="combobox-dropdown" :class="{open:comboOpen&&filteredPairs.length}">
+                                    <div class="combobox-option" v-for="p in filteredPairs.slice(0,50)" :key="p"
+                                         @click.stop="togglePair(p)" :class="{comactive:selectedPairs.includes(p)}">
+                                        <span class="pair-name">{{ p }}</span><span class="pair-quote">USDT</span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div style="display:flex;gap:8px;margin-top:12px">
+                        <button class="btn btn-accent" @click="saveTcpSettings" :disabled="running">Save Parameters</button>
+                        <button class="btn" @click="runBacktest" :disabled="btRunning">{{ btRunning ? 'Running...' : '▶ Backtest' }}</button>
+                        <button v-if="running&&!suspended" class="btn btn-red" @click="suspendBot" :disabled="suspended">❚❚ Suspend</button>
+                        <button v-if="suspended" class="btn btn-accent" @click="resumeBot">▶ Resume</button>
+                        <button v-if="running||suspended" class="btn btn-red" @click="stopBot">■ Stop</button>
+                        <span class="badge" :class="suspended?'badge-yellow':running?'badge-green':'badge-accent'" style="margin-left:auto">{{ suspended ? 'SUSPENDED' : running ? 'RUNNING' : 'STOPPED' }}</span>
+                    </div>
+                    <span v-if="btStatus" style="margin-top:8px;display:block;font-size:11px"
+                        :class="btOk?'p-pos':'p-neg'">{{ btStatus }}</span>
+                </div>
+                <div v-if="btResult" class="card" style="margin-bottom:16px">
+                    <h3 style="font-size:13px;margin-bottom:12px">Backtest Result</h3>
+                    <div class="metrics" style="margin-bottom:12px">
+                        <div class="metric"><div class="val" :class="btResult.win_rate>=50?'p-pos':'p-neg'">{{ btResult.win_rate }}%</div><div class="lbl">Win Rate</div></div>
+                        <div class="metric"><div class="val" :class="btResult.total_pnl>=0?'p-pos':'p-neg'">{{ btResult.total_pnl.toFixed(2) }}</div><div class="lbl">Total PnL</div></div>
+                        <div class="metric"><div class="val" :class="btResult.max_drawdown<10?'p-pos':btResult.max_drawdown<25?'badge-yellow':'p-neg'">{{ btResult.max_drawdown }}%</div><div class="lbl">Max DD</div></div>
+                        <div class="metric"><div class="val" style="color:var(--accent)">{{ btResult.sharpe_ratio }}</div><div class="lbl">Sharpe</div></div>
+                    </div>
+                    <div style="font-size:11px;color:var(--t3)">
+                        {{ btResult.total_trades }} trades · {{ btResult.timeframe }}
+                        · {{ (btResult.pairs || []).slice(0, 5).join(', ') }}
+                        · {{ (btResult.strategies || []).slice(0, 5).join(', ') }}
+                    </div>
+                    <div v-if="btResult.total_trades >= 1" style="margin-top:12px">
+                        <button class="btn btn-accent" @click="confirmStart = true">✓ Approve & Start Trading</button>
+                        <button class="btn" @click="btResult = null; btStatus = ''">Cancel</button>
+                    </div>
+                    <div v-if="btResult && btResult.total_trades === 0" style="margin-top:12px;color:var(--t3);font-size:12px">No signals generated — adjust parameters and try again.</div>
+                </div>
+                <div v-if="btSkipped.length" class="card" style="margin-top:12px">
+                    <h3 style="font-size:12px;color:var(--yellow);margin-bottom:8px">Skipped Pairs</h3>
+                    <div v-for="s in btSkipped" :key="s.symbol || s" style="font-size:11px;color:var(--t3)">
+                        {{ s.symbol || s }}: {{ s.reason || 'Skipped' }}
+                    </div>
+                </div>
+                <div class="metrics" style="margin-bottom:16px">
                     <div class="metric">
                         <div class="val" :class="dailyPnl>=0?'p-pos':'p-neg'">{{ dailyPnl.toFixed(2) }}</div>
                         <div class="lbl">Daily P&amp;L</div>
@@ -230,7 +310,7 @@
                                 <option :value="500">500</option>
                             </select>
                         </div>
-                        <button class="btn btn-accent" @click="computeIndicators" :disabled="computingInd">{{ computingInd ? 'Computing...' : '\u26A1 Compute' }}</button>
+                        <button class="btn btn-accent" @click="computeIndicators" :disabled="computingInd || !connected" :title="!connected ? 'Connect to exchange first' : ''">{{ computingInd ? 'Computing...' : '\u26A1 Compute' }}</button>
                     </div>
                 </div>
                 <div v-if="indComputed" style="margin-bottom:16px">
@@ -376,6 +456,103 @@
                     </table>
                 </div>
             </section>
+            <section v-if="tab==='backtest'" class="section-enter">
+                <h2 style="font-family:var(--font-h);font-size:20px;margin-bottom:20px">Backtest Engine</h2>
+                <div class="card" style="margin-bottom:16px">
+                    <div class="grid-2" style="gap:16px">
+                        <div class="form-group"><label>Pairs (comma-separated)</label><input v-model="btPairs"
+                                placeholder="BTC/USDT,ETH/USDT"></div>
+                        <div class="form-group"><label>Timeframe</label>
+                            <select v-model="btTimeframe">
+                                <option value="1m">1 Min</option>
+                                <option value="5m">5 Min</option>
+                                <option value="15m" selected>15 Min</option>
+                                <option value="1h">1 Hour</option>
+                                <option value="4h">4 Hours</option>
+                                <option value="1d">1 Day</option>
+                            </select>
+                        </div>
+                        <div class="form-group"><label>Candles</label><input type="number" v-model.number="btLimit"
+                                min="500" max="5000" step="100"></div>
+                        <div class="form-group"><label>Strategies</label>
+                            <div style="display:flex;flex-wrap:wrap;gap:8px">
+                                <label v-for="s in strategies" :key="s.id" class="toggle"
+                                    style="font-size:11px">
+                                    <input type="checkbox" :value="s.id" v-model="btStrategyIds"> {{ s.name || s.id }}
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+                    <div style="display:flex;gap:12px;margin-top:16px">
+                        <button class="btn btn-accent" @click="runBacktest" :disabled="btRunning">{{ btRunning ? 'Running...' : '▶ Run Backtest' }}</button>
+                        <button class="btn" @click="loadBacktestHistory" :disabled="btLoading">History</button>
+                    </div>
+                    <span v-if="btStatus" style="margin-top:8px;display:block;font-size:11px"
+                        :class="btOk?'p-pos':'p-neg'">{{ btStatus }}</span>
+                </div>
+                <div v-if="btResult" class="card" style="margin-bottom:16px">
+                    <h3 style="font-size:13px;margin-bottom:12px">Last Result</h3>
+                    <div class="metrics" style="margin-bottom:12px">
+                        <div class="metric"><div class="val" :class="btResult.win_rate>=50?'p-pos':'p-neg'">{{ btResult.win_rate }}%</div><div class="lbl">Win Rate</div></div>
+                        <div class="metric"><div class="val" :class="btResult.total_pnl>=0?'p-pos':'p-neg'">{{ btResult.total_pnl.toFixed(2) }}</div><div class="lbl">Total PnL</div></div>
+                        <div class="metric"><div class="val" style="color:var(--t2)">{{ btResult.max_drawdown }}%</div><div class="lbl">Max Drawdown</div></div>
+                        <div class="metric"><div class="val" style="color:var(--accent)">{{ btResult.sharpe_ratio }}</div><div class="lbl">Sharpe Ratio</div></div>
+                    </div>
+                    <div style="font-size:11px;color:var(--t3)">{{ btResult.total_trades }} trades · {{ btResult.timeframe }} · {{ btResult.pairs?.join(', ') }} · {{ btResult.strategies?.join(', ') }}</div>
+                </div>
+                <div class="card">
+                    <h3 style="font-size:13px;margin-bottom:12px">Backtest History</h3>
+                    <table>
+                        <thead><tr><th>Date</th><th>Pairs</th><th>TF</th><th>Trades</th><th>Win Rate</th><th>PnL</th><th>Max DD</th><th>Sharpe</th></tr></thead>
+                        <tbody>
+                            <tr v-for="r in btHistory" :key="r.id">
+                                <td style="color:var(--t3)">{{ r.created_at?.split('T')[0] }}</td>
+                                <td>{{ (r.pairs || []).slice(0,3).join(', ') }}{{ (r.pairs||[]).length > 3 ? '...' : '' }}</td>
+                                <td>{{ r.timeframe }}</td>
+                                <td>{{ r.total_trades }}</td>
+                                <td :class="r.win_rate>=50?'p-pos':'p-neg'">{{ r.win_rate }}%</td>
+                                <td :class="r.total_pnl>=0?'p-pos':'p-neg'">{{ r.total_pnl.toFixed(2) }}</td>
+                                <td style="color:var(--t2)">{{ r.max_drawdown }}%</td>
+                                <td style="color:var(--accent)">{{ r.sharpe_ratio }}</td>
+                            </tr>
+                            <tr v-if="!btHistory.length"><td colspan="8" style="color:var(--t3);text-align:center;padding:32px">No backtest history</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+            <section v-if="tab==='scan'" class="section-enter">
+                <h2 style="font-family:var(--font-h);font-size:20px;margin-bottom:20px">Pair Scan</h2>
+                <div class="card" style="margin-bottom:16px">
+                    <div style="display:flex;gap:12px;align-items:end;flex-wrap:wrap">
+                        <div class="form-group" style="flex:1;min-width:200px"><label>Scan Mode</label>
+                            <select v-model="scanMode">
+                                <option value="auto">Auto (weighted by volatility)</option>
+                                <option value="selected">Selected Pairs Only</option>
+                            </select>
+                        </div>
+                        <button class="btn btn-accent" @click="runScan" :disabled="scanning">{{ scanning ? 'Scanning...' : '◈ Scan Pairs' }}</button>
+                    </div>
+                </div>
+                <div v-if="scanResults.length" class="card">
+                    <h3 style="font-size:13px;margin-bottom:12px">Scan Results</h3>
+                    <table>
+                        <thead><tr><th>Pair</th><th>Score</th><th>Weight</th><th>Target (USDT)</th><th>Price</th></tr></thead>
+                        <tbody>
+                            <tr v-for="a in scanResults" :key="a.symbol" @click="analyzeCoin(a.symbol)" class="cursor-pointer">
+                                <td>{{ a.symbol }}</td>
+                                <td style="color:var(--accent)">{{ a.score?.toFixed(2) }}</td>
+                                <td>{{ (a.weight*100).toFixed(1) }}%</td>
+                                <td class="p-pos">{{ a.target_amount?.toFixed(2) }}</td>
+                                <td style="color:var(--t2)">{{ a.price?.toFixed(4) }}</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div v-else class="card" style="text-align:center;padding:40px;color:var(--t3)">
+                    <div style="font-size:24px">◈</div>
+                    <div>Click Scan Pairs to find high-momentum coins</div>
+                </div>
+            </section>
             <section v-if="tab==='settings'" class="section-enter">
                 <h2 style="font-family:var(--font-h);font-size:20px;margin-bottom:20px">Settings</h2>
                 <div class="grid-2">
@@ -472,6 +649,22 @@
                 </div>
             </section>
         </main>
+        <div class="modal-overlay" v-if="confirmStart" @click.self="confirmStart = false">
+            <div class="modal">
+                <h2>Confirm Start Trading</h2>
+                <div v-if="!sandbox" class="badge badge-red" style="display:inline-block;margin-bottom:12px;font-size:13px;padding:6px 14px">LIVE MODE — Real funds will be used.</div>
+                <div style="font-size:12px;color:var(--t2);margin-bottom:16px">
+                    <p>Pairs: <b style="color:var(--t1)">{{ selectedPairs.join(', ') }}</b></p>
+                    <p>Strategies: <b style="color:var(--t1)">{{ (strategies.filter(s => btStrategyIds.includes(s.id))).map(s => s.name).join(', ') || btStrategyIds.join(', ') }}</b></p>
+                    <p>Timeframe: <b style="color:var(--t1)">{{ tradingTimeframe }}</b></p>
+                    <p>Balance: <b style="color:var(--accent)">${{ balance.toFixed(2) }}</b></p>
+                </div>
+                <div style="display:flex;gap:12px">
+                    <button class="btn btn-accent" @click="confirmStartTrading">Confirm — Start Trading</button>
+                    <button class="btn" @click="confirmStart = false">Cancel</button>
+                </div>
+            </div>
+        </div>
         <div class="modal-overlay" v-if="showCustomModal" @click.self="showCustomModal=false">
             <div class="modal">
                 <h2>Build Custom Strategy</h2>
@@ -523,8 +716,8 @@
         <div class="modal-overlay" v-if="showAnalysis" @click.self="showAnalysis=false">
             <div class="modal analysis-modal">
                 <div class="analysis-header">
-                    <h2 v-if="analysisData">{{ analysisData.symbol }} Analysis</h2>
-                    <span v-if="analysisData" class="rec-badge"
+                    <h2 v-if="analysisData && analysisData.symbol">{{ analysisData.symbol }} Analysis</h2>
+                    <span v-if="analysisData && analysisData.recommendation" class="rec-badge"
                         :class="'rec-'+analysisData.recommendation.toLowerCase()">{{ analysisData.recommendation
                         }}</span>
                     <button class="btn btn-sm" @click="showAnalysis=false">✕</button>
@@ -608,6 +801,13 @@
                     function showToast(msg, type = 'success') { toastMsg.value = msg; toastType.value = type; clearTimeout(toastTimer); toastTimer = setTimeout(() => { toastMsg.value = '' }, 3000) }
                     const showCustomModal = ref(false), customName = ref(''), customBuy = ref([{ indicator: 'rsi', operator: '<', value: 50 }]), customSell = ref([{ indicator: 'rsi', operator: '>', value: 70 }]);
                     const showAnalysis = ref(false), analysisData = ref(null), analyzing = ref('');
+                    const btPairs = ref(''), btTimeframe = ref('15m'), btLimit = ref(500), btStrategyIds = ref([]);
+                    const btRunning = ref(false), btLoading = ref(false), btResult = ref(null), btHistory = ref([]);
+                    const btStatus = ref(''), btOk = ref(false), btSkipped = ref([]);
+                    const scanMode = ref('auto'), scanning = ref(false), scanResults = ref([]);
+                    const layoutMode = ref(localStorage.getItem('scalpx_layout') || 'grid');
+                    const tradingTimeframe = ref('15m'), suspended = ref(false), confirmStart = ref(false);
+                    function setLayout(mode) { layoutMode.value = mode; localStorage.setItem('scalpx_layout', mode) }
                     async function analyzeCoin(sym) { showAnalysis.value = true; analyzing.value = sym; analysisData.value = null; try { const d = await api('/api/analyze/' + sym); if (d.ok) { analysisData.value = d; showToast('Analysis complete for ' + sym) } else { showToast('Analysis failed: ' + (d.error || 'Unknown'), 'error'); showAnalysis.value = false } } catch (e) { showToast('Analysis error: ' + e.message, 'error'); showAnalysis.value = false } analyzing.value = '' }
                     const calcEntry = ref(0), calcSL = ref(0); let pnlChart = null;
                     const calcRiskAmount = computed(() => balance.value * risk.value.max_risk_per_trade / 100);
@@ -616,33 +816,64 @@
                     function togglePair(p) { if (selectedPairs.value.includes(p)) selectedPairs.value = selectedPairs.value.filter(x => x !== p); else selectedPairs.value.push(p); comboSearch.value = '' }
                     function removePair(p) { selectedPairs.value = selectedPairs.value.filter(x => x !== p) }
                     function addPairFromSearch() { if (filteredPairs.value.length) { togglePair(filteredPairs.value[0]) } }
-                    async function loadPairs() { try { const d = await api('/api/pairs'); if (d.ok) { allPairs.value = d.pairs } } catch (e) { } }
+                    async function loadPairs() { if (!connected.value) return; try { const d = await api('/api/pairs'); if (d.ok && d.pairs && d.pairs.length) { allPairs.value = d.pairs } } catch (e) { } }
                     const filteredOpenPositions = computed(() => { if (!selectedPairs.value.length) return openPositions.value; return openPositions.value.filter(p => selectedPairs.value.includes(p.symbol)); });
                     const filteredTradeHistory = computed(() => { const list = tradeHistory.value.slice().reverse(); if (!selectedPairs.value.length) return list; return list.filter(t => selectedPairs.value.includes(t.symbol)); });
                     const filteredAllocations = computed(() => { if (!selectedPairs.value.length) return allocations.value; return allocations.value.filter(a => selectedPairs.value.includes(a.symbol)); });
                     const stratDescs = { ema_cross: 'Fast/slow EMA crossover for trend entries.', rsi_reversion: 'RSI oversold/overbought + Bollinger Band.', macd_momentum: 'MACD histogram zero-line crossover.', vwap_pullback: 'Price pullback to VWAP with EMA confirmation.', multi_layer: 'RSI + EMA trend + ATR volatility filter.', supertrend_momentum: 'SuperTrend direction flip signals.', ichimoku_cloud: 'Tenkan/Kijun cross + cloud break.', donchian_breakout: 'Price breakout on Donchian Channel.', adx_trend: 'ADX strength + DI directional filter.' };
                     const strategyDesc = id => stratDescs[id] || 'Custom user-defined strategy.';
-                    async function api(u, m = 'GET', b = null) { const o = { method: m, headers: { 'Content-Type': 'application/json' } }; if (b) o.body = JSON.stringify(b); return (await fetch(u, o)).json() }
-                    async function loadStatus() { const d = await api('/api/status'); running.value = d.running; connected.value = d.connected; exchange.value = d.saved_exchange || d.exchange_id; sandbox.value = d.saved_sandbox ?? d.sandbox; tradingMode.value = d.saved_trading_mode || d.trading_mode; accountMode.value = d.account_mode; balance.value = d.balance; dailyPnl.value = d.daily_pnl; totalPnl.value = d.total_pnl; winRate.value = d.wins + d.losses > 0 ? Math.round(d.wins / (d.wins + d.losses) * 100) : 0; openPositions.value = d.open_positions; tradeHistory.value = d.trade_history; strategies.value = d.strategies; risk.value = d.risk; dailyTarget.value = d.daily_target_pct; allocations.value = d.coin_allocations; pnlHistory.value = d.pnl_history; pairsInput.value = (d.selected_pairs || []).join(', '); selectedPairs.value = d.selected_pairs || []; tgEnabled.value = d.telegram_enabled || false; tgChatId.value = d.telegram_chat_id || ''; if (d.telegram_token_set) tgBotToken.value = '••••••••'; nextTick(() => updateChart()) }
+                    async function api(u, m = 'GET', b = null) { const o = { method: m, headers: { 'Content-Type': 'application/json' } }; if (b) o.body = JSON.stringify(b); try { const r = await fetch(u, o); const text = await r.text(); try { return JSON.parse(text); } catch(e) { console.error('API parse error', u, text.slice(0, 200)); return { ok: false, error: 'Invalid server response' }; } } catch(e) { console.error('API fetch error', u, e.message); return { ok: false, error: e.message }; } }
+                    async function loadStatus() { const d = await api('/api/status'); running.value = d.running; connected.value = d.connected; exchange.value = d.saved_exchange || d.exchange_id; sandbox.value = d.saved_sandbox ?? d.sandbox; tradingMode.value = d.saved_trading_mode || d.trading_mode; accountMode.value = d.account_mode; balance.value = d.balance; dailyPnl.value = d.daily_pnl; totalPnl.value = d.total_pnl; winRate.value = d.wins + d.losses > 0 ? Math.round(d.wins / (d.wins + d.losses) * 100) : 0; openPositions.value = d.open_positions; tradeHistory.value = d.trade_history; strategies.value = d.strategies; risk.value = d.risk; dailyTarget.value = d.daily_target_pct; allocations.value = d.coin_allocations; pnlHistory.value = d.pnl_history; pairsInput.value = (d.selected_pairs || []).join(', '); selectedPairs.value = d.selected_pairs || []; tgEnabled.value = d.telegram_enabled || false; tgChatId.value = d.telegram_chat_id || ''; if (d.telegram_token_set) tgBotToken.value = '••••••••'; suspended.value = d.suspended || false; tradingTimeframe.value = d.trading_timeframe || '15m'; nextTick(() => updateChart()) }
                     async function loadIndicators() { indicators.value = await api('/api/indicators') }
                     async function loadTelegramSettings() { try { const d = await api('/api/settings/telegram'); if (d.ok) { tgEnabled.value = d.enabled; tgBotToken.value = d.bot_token ? '••••••••' : ''; tgChatId.value = d.chat_id; } } catch (e) { } }
-                    async function connectExchange() { const d = await api('/api/connect', 'POST', { exchange: exchange.value, api_key: apiKey.value, api_secret: apiSecret.value, sandbox: sandbox.value, trading_mode: tradingMode.value }); connectOk.value = d.ok; connectMsg.value = d.ok ? `Connected \u00B7 $${d.balance}` : d.error; if (d.ok) { connected.value = true; balance.value = d.balance } }
+                    async function connectExchange() { const d = await api('/api/connect', 'POST', { exchange: exchange.value, api_key: apiKey.value, api_secret: apiSecret.value, sandbox: sandbox.value, trading_mode: tradingMode.value }); connectOk.value = d.ok; connectMsg.value = d.ok ? `Connected \u00B7 $${d.balance}` : d.error; if (d.ok) { connected.value = true; balance.value = d.balance; await loadPairs(); } }
                     async function validateKeys() { if (!apiKey.value || !apiSecret.value) { showToast('Enter API key and secret first', 'error'); return } validating.value = true; connectMsg.value = ''; try { const d = await api('/api/settings/validate', 'POST', { exchange: exchange.value, api_key: apiKey.value, api_secret: apiSecret.value, sandbox: sandbox.value, trading_mode: tradingMode.value }); connectOk.value = d.ok; connectMsg.value = d.ok ? `Valid \u00B7 Balance: $${d.balance?.total?.toFixed(2) || 'N/A'}` : d.error; showToast(d.ok ? 'API keys are valid!' : 'Validation failed: ' + d.error, d.ok ? 'success' : 'error') } catch (e) { showToast('Validation error: ' + e.message, 'error'); connectOk.value = false } validating.value = false }
-                    async function toggleBot() { if (running.value) { await api('/api/bot/stop', 'POST'); running.value = false } else { await api('/api/bot/start', 'POST'); running.value = true } }
+                    async function toggleBot() { if (running.value) { await api('/api/bot/stop', 'POST'); running.value = false } else if (suspended.value) { await resumeBot() } else { confirmStart.value = true } }
                     async function saveStrategies() { const d = await api('/api/strategies', 'POST', { strategies: strategies.value }); if (d.ok) { showToast('Strategies saved & running!'); setTimeout(() => { tab.value = 'dashboard' }, 2000) } else { showToast('Failed to save strategies', 'error') } }
                     async function saveRisk() { const d = await api('/api/risk', 'POST', risk.value); if (d.ok) showToast('Risk config saved!'); else showToast('Failed to save risk config', 'error') }
                     function resetRisk() { risk.value = { max_risk_per_trade: 1, daily_loss_limit: 3, max_drawdown: 10, max_open_trades: 5, use_trailing_stop: true, trailing_stop_pct: 0.3, risk_reward_ratio: 2, sl_atr_multiplier: 1.5 } }
-                    async function saveSettings() { const d = await api('/api/settings', 'POST', { exchange: exchange.value, api_key: apiKey.value, api_secret: apiSecret.value, sandbox: sandbox.value, trading_mode: tradingMode.value, daily_target_pct: dailyTarget.value, account_mode: accountMode.value, selected_pairs: selectedPairs.value }); if (d.ok) showToast('Settings saved!'); else showToast('Failed to save settings', 'error') }
+                    async function saveSettings() { const d = await api('/api/settings', 'POST', { exchange: exchange.value, api_key: apiKey.value, api_secret: apiSecret.value, sandbox: sandbox.value, trading_mode: tradingMode.value, daily_target_pct: dailyTarget.value, account_mode: accountMode.value, selected_pairs: selectedPairs.value, trading_timeframe: tradingTimeframe.value }); if (d.ok) showToast('Settings saved!'); else showToast('Failed to save settings', 'error') }
                     async function scanPairs() { const d = await api('/api/scan_pairs', 'POST'); if (d.ok) { allocations.value = d.allocations; pairsInput.value = d.allocations.map(a => a.symbol).join(', ') } }
                     async function submitCustomStrategy() { const d = await api('/api/custom_strategy', 'POST', { name: customName.value || 'Custom', buy_conditions: customBuy.value, sell_conditions: customSell.value }); if (d.ok) { showToast('Custom strategy saved!'); showCustomModal.value = false; await loadStatus() } else showToast('Failed to save strategy', 'error') }
-                    async function computeIndicators() { computingInd.value = true; indComputed.value = null; try { const d = await api('/api/indicators/compute', 'POST', { symbol: indSymbol.value, timeframe: indTimeframe.value, bars: indBars.value }); if (d.ok) { indComputed.value = d; showToast('Indicators computed for ' + d.symbol) } else { showToast('Compute failed: ' + (d.error || 'Unknown'), 'error') } } catch (e) { showToast('Error: ' + e.message, 'error') } computingInd.value = false }
+                    async function computeIndicators() { if (!connected.value) { showToast('Connect to exchange first', 'error'); return; } computingInd.value = true; indComputed.value = null; try { const d = await api('/api/indicators/compute', 'POST', { symbol: indSymbol.value, timeframe: indTimeframe.value, bars: indBars.value }); if (d.ok) { indComputed.value = d; showToast('Indicators computed for ' + d.symbol) } else { showToast('Compute failed: ' + (d.error || 'Unknown'), 'error') } } catch (e) { showToast('Error: ' + e.message, 'error') } computingInd.value = false }
                     async function saveTelegram() { savingTelegram.value = true; tgStatus.value = ''; try { const d = await api('/api/settings/telegram', 'POST', { bot_token: tgBotToken.value === '••••••••' ? '' : tgBotToken.value, chat_id: tgChatId.value, enabled: tgEnabled.value }); tgStatusOk.value = d.ok; tgStatus.value = d.ok ? 'Telegram settings saved!' : (d.error || 'Save failed'); } catch (e) { tgStatusOk.value = false; tgStatus.value = 'Error: ' + e.message; } savingTelegram.value = false; }
                     async function testTelegram() { if (!tgBotToken.value || tgBotToken.value === '••••••••' || !tgChatId.value) { tgStatusOk.value = false; tgStatus.value = 'Enter bot token and chat ID first'; return; } testingTelegram.value = true; tgStatus.value = ''; try { const d = await api('/api/telegram/test', 'POST', { bot_token: tgBotToken.value, chat_id: tgChatId.value }); tgStatusOk.value = d.ok; tgStatus.value = d.ok ? 'Test message sent! Check your Telegram.' : (d.error || 'Send failed'); } catch (e) { tgStatusOk.value = false; tgStatus.value = 'Error: ' + e.message; } testingTelegram.value = false; }
+                    async function saveTcpSettings() { const d = await api('/api/settings', 'POST', { exchange: exchange.value, api_key: apiKey.value, api_secret: apiSecret.value, sandbox: sandbox.value, trading_mode: tradingMode.value, daily_target_pct: dailyTarget.value, account_mode: accountMode.value, selected_pairs: selectedPairs.value, trading_timeframe: tradingTimeframe.value }); if (d.ok) showToast('Parameters saved'); else showToast('Save failed', 'error') }
+                    async function suspendBot() { const d = await api('/api/bot/suspend', 'POST'); if (d.ok) { suspended.value = true; showToast('Bot suspended — monitoring open positions') } }
+                    async function resumeBot() { const d = await api('/api/bot/resume', 'POST'); if (d.ok) { suspended.value = false; showToast('Bot resumed — scanning for entries') } }
+                    async function stopBot() { await api('/api/bot/stop', 'POST'); running.value = false; suspended.value = false; showToast('Bot stopped') }
+                    async function confirmStartTrading() { const d = await api('/api/bot/start', 'POST', { pairs: selectedPairs.value, strategies: btStrategyIds.value, timeframe: tradingTimeframe.value }); if (d.ok) { confirmStart.value = false; running.value = true; showToast('Bot started'); btResult.value = null; btStatus.value = '' } else { showToast('Start failed: ' + (d.error || 'Unknown'), 'error') } }
                     function initChart() { const ctx = document.getElementById('pnlChart'); if (!ctx) return; pnlChart = new Chart(ctx, { type: 'line', data: { labels: [], datasets: [{ label: 'PnL ($)', data: [], borderColor: '#00e5c7', backgroundColor: 'rgba(0,229,199,0.08)', borderWidth: 2, fill: true, tension: 0.3, pointRadius: 2 }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: '#1a1a1a' }, ticks: { color: '#5a5a5a', font: { size: 9, family: 'DM Mono' } } }, y: { grid: { color: '#1a1a1a' }, ticks: { color: '#5a5a5a', font: { size: 9, family: 'DM Mono' } } } } } }) }
+                    async function runBacktest() {
+                        const pairs = btPairs.value.split(',').map(s => s.trim()).filter(Boolean);
+                        if (!pairs.length) { showToast('Enter at least one pair', 'error'); return }
+                        if (!btStrategyIds.value.length) { showToast('Select at least one strategy', 'error'); return }
+                        btRunning.value = true; btStatus.value = ''; btResult.value = null;
+                        try {
+                            const d = await api('/api/trading/backtest', 'POST', { pairs, strategies: btStrategyIds.value, timeframe: btTimeframe.value, limit: btLimit.value });
+                            if (d.ok) { btResult.value = d.result; btOk.value = true; btStatus.value = 'Backtest complete — ' + d.result.total_trades + ' trades'; showToast('Backtest complete'); await loadBacktestHistory() } else { btOk.value = false; btStatus.value = d.error || 'Backtest failed'; showToast('Backtest failed: ' + (d.error || 'Unknown'), 'error') }
+                        } catch (e) { btOk.value = false; btStatus.value = e.message; showToast('Backtest error: ' + e.message, 'error') }
+                        btRunning.value = false;
+                    }
+                    async function loadBacktestHistory() {
+                        btLoading.value = true;
+                        try { const d = await api('/api/trading/backtest/history'); btHistory.value = Array.isArray(d) ? d : [] } catch (e) { }
+                        btLoading.value = false;
+                    }
+                    async function runScan() {
+                        scanning.value = true; scanResults.value = [];
+                        try {
+                            const d = await api('/api/scan_pairs', 'POST', { force_all: scanMode.value === 'auto' });
+                            if (d.ok && d.allocations && d.allocations.length) { scanResults.value = d.allocations; showToast('Scan complete — ' + d.allocations.length + ' pairs') }
+                            else { showToast(d.error ? 'Scan failed: ' + d.error : 'No allocations found', 'error') }
+                        } catch (e) { showToast('Scan error: ' + e.message, 'error') }
+                        scanning.value = false;
+                    }
+                    function setLayout(mode) { layoutMode.value = mode; localStorage.setItem('scalpx_layout', mode) }
                     function updateChart() { if (!pnlChart) return; const d = pnlHistory.value; pnlChart.data.labels = d.map(p => p.time); pnlChart.data.datasets[0].data = d.map(p => p.cum_pnl); const last = d.length ? d[d.length - 1].cum_pnl : 0; pnlChart.data.datasets[0].borderColor = last >= 0 ? '#00e676' : '#ff3b5c'; pnlChart.data.datasets[0].backgroundColor = last >= 0 ? 'rgba(0,230,118,0.06)' : 'rgba(255,59,92,0.06)'; pnlChart.update('none') }
-                    function initSocket() { const s = io(); s.on('state_update', d => { running.value = d.running ?? running.value; connected.value = d.connected ?? connected.value; if (d.balance !== undefined) balance.value = d.balance; if (d.daily_pnl !== undefined) dailyPnl.value = d.daily_pnl; if (d.total_pnl !== undefined) totalPnl.value = d.total_pnl; if (d.win_rate !== undefined) winRate.value = d.win_rate; if (d.open_positions) openPositions.value = d.open_positions; if (d.pnl_history) { pnlHistory.value = d.pnl_history; updateChart() } if (d.coin_allocations) allocations.value = d.coin_allocations }); s.on('trade_opened', p => { if (!openPositions.value.find(x => x.id === p.id)) openPositions.value.push(p) }); s.on('trade_closed', t => { tradeHistory.value.push(t); openPositions.value = openPositions.value.filter(x => x.id !== t.id) }) }
-                    onMounted(async () => { await loadStatus(); await loadIndicators(); await loadPairs(); await loadTelegramSettings(); await nextTick(); initChart(); updateChart(); initSocket(); document.addEventListener('click', () => { comboOpen.value = false }) });
-                    return { tab, running, connected, sandbox, tradingMode, accountMode, exchange, balance, dailyPnl, totalPnl, winRate, dailyTarget, openPositions, tradeHistory, allocations, pnlHistory, strategies, indicators, risk, apiKey, apiSecret, connectMsg, connectOk, pairsInput, validating, selectedPairs, comboSearch, comboOpen, allPairs, filteredPairs, togglePair, removePair, addPairFromSearch, indSymbol, indTimeframe, indBars, indComputed, computingInd, computeIndicators, showCustomModal, customName, customBuy, customSell, calcEntry, calcSL, calcRiskAmount, calcPositionSize, strategyDesc, connectExchange, validateKeys, toggleBot, saveStrategies, saveRisk, resetRisk, saveSettings, scanPairs, submitCustomStrategy, toastMsg, toastType, showAnalysis, analysisData, analyzing, analyzeCoin, filteredOpenPositions, filteredTradeHistory, filteredAllocations, expandedPosition, tgBotToken, tgChatId, tgEnabled, savingTelegram, testingTelegram, tgStatus, tgStatusOk, saveTelegram, testTelegram }
+                    function initSocket() { const s = io({ transports: ['websocket'] }); s.on('state_update', d => { running.value = d.running ?? running.value; connected.value = d.connected ?? running.value; if (d.balance !== undefined) balance.value = d.balance; if (d.daily_pnl !== undefined) dailyPnl.value = d.daily_pnl; if (d.total_pnl !== undefined) totalPnl.value = d.total_pnl; if (d.win_rate !== undefined) winRate.value = d.win_rate; if (d.open_positions) openPositions.value = d.open_positions; if (d.pnl_history) { pnlHistory.value = d.pnl_history; updateChart() } if (d.coin_allocations) allocations.value = d.coin_allocations; if (d.suspended !== undefined) suspended.value = d.suspended }); s.on('trade_opened', p => { if (!openPositions.value.find(x => x.id === p.id)) openPositions.value.push(p) }); s.on('trade_closed', t => { tradeHistory.value.push(t); openPositions.value = openPositions.value.filter(x => x.id !== t.id) }); s.on('bot_error', d => { showToast(d.message || 'Bot error', 'error') }) }
+                    onMounted(async () => { const promises = [loadStatus(), loadIndicators(), loadPairs(), loadTelegramSettings(), loadBacktestHistory()]; await Promise.all(promises); await nextTick(); initChart(); updateChart(); initSocket(); document.addEventListener('click', () => { comboOpen.value = false }) });
+                    return { tab, running, connected, sandbox, tradingMode, accountMode, exchange, balance, dailyPnl, totalPnl, winRate, dailyTarget, openPositions, tradeHistory, allocations, pnlHistory, strategies, indicators, risk, apiKey, apiSecret, connectMsg, connectOk, pairsInput, validating, selectedPairs, comboSearch, comboOpen, allPairs, filteredPairs, togglePair, removePair, addPairFromSearch, indSymbol, indTimeframe, indBars, indComputed, computingInd, computeIndicators, showCustomModal, customName, customBuy, customSell, calcEntry, calcSL, calcRiskAmount, calcPositionSize, strategyDesc, connectExchange, validateKeys, toggleBot, saveStrategies, saveRisk, resetRisk, saveSettings, scanPairs, submitCustomStrategy, toastMsg, toastType, showAnalysis, analysisData, analyzing, analyzeCoin, filteredOpenPositions, filteredTradeHistory, filteredAllocations, expandedPosition, tgBotToken, tgChatId, tgEnabled, savingTelegram, testingTelegram, tgStatus, tgStatusOk, saveTelegram, testTelegram, btPairs, btTimeframe, btLimit, btStrategyIds, btRunning, btLoading, btResult, btHistory, btStatus, btOk, btSkipped, scanMode, scanning, scanResults, layoutMode, setLayout, runBacktest, loadBacktestHistory, runScan, tradingTimeframe, suspended, confirmStart, saveTcpSettings, suspendBot, resumeBot, stopBot, confirmStartTrading }
                 }
             });
             app.mount('#app');

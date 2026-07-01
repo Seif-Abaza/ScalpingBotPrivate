@@ -233,6 +233,16 @@
             min-height: calc(100vh - 54px)
         }
 
+        .main.stack-mode .card {
+            margin-bottom: 12px
+        }
+
+        .main.stack-mode .grid-2,
+        .main.stack-mode .grid-23,
+        .main.stack-mode .grid-3 {
+            grid-template-columns: 1fr
+        }
+
         .card {
             background: var(--card);
             border: 1px solid var(--b1);
@@ -856,44 +866,82 @@
             }
         }
 
-        @media(max-width:900px) {
-            .sidebar {
-                width: 60px;
-                padding: 12px 0
-            }
+         @media(max-width:900px) {
+             .sidebar {
+                 width: 60px;
+                 padding: 12px 0
+             }
 
-            .logo h1 {
-                font-size: 14px
-            }
+             .logo h1 {
+                 font-size: 14px
+             }
 
-            .logo span {
-                display: none
-            }
+             .logo span {
+                 display: none
+             }
 
-            .nav a span {
-                display: none
-            }
+             .nav a span {
+                 display: none
+             }
 
-            .nav a {
-                justify-content: center;
-                padding: 12px
-            }
+             .nav a {
+                 justify-content: center;
+                 padding: 12px
+             }
 
-            .topbar {
-                left: 60px
-            }
+             .topbar {
+                 left: 60px
+             }
 
-            .main {
-                margin-left: 60px
-            }
+             .main {
+                 margin-left: 60px
+             }
 
-            .metrics {
-                grid-template-columns: repeat(2, 1fr)
-            }
+             .metrics {
+                 grid-template-columns: repeat(2, 1fr)
+             }
 
-            .grid-2,
-            .grid-23,
-            .grid-3 {
-                grid-template-columns: 1fr
-            }
-        }
+             .grid-2,
+             .grid-23,
+             .grid-3 {
+                 grid-template-columns: 1fr
+             }
+         }
+
+         @media(max-width:600px) {
+             .topbar {
+                 flex-wrap: wrap;
+                 height: auto;
+                 padding: 8px 12px;
+                 gap: 8px
+             }
+
+             .topbar .toggles {
+                 width: 100%;
+                 justify-content: flex-end
+             }
+
+             .main {
+                 margin-left: 60px;
+                 padding: 12px
+             }
+
+             .metrics {
+                 grid-template-columns: repeat(2, 1fr)
+             }
+         }
+
+         /* Layout modes */
+         .main.stack-mode .card {
+             margin-bottom: 12px
+         }
+
+         .main.stack-mode .grid-2,
+         .main.stack-mode .grid-23,
+         .main.stack-mode .grid-3 {
+             grid-template-columns: 1fr
+         }
+
+         .main.stack-mode .metrics {
+             grid-template-columns: repeat(2, 1fr)
+         }

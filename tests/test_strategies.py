@@ -15,6 +15,7 @@ from scalpx.strategies import (
     CustomStrategy,
     build_strategy,
     STRATEGY_MAP,
+    Direction,
 )
 
 
@@ -26,57 +27,39 @@ def _df(cols, n=5):
 
 class TestEMA:
     def test_buy(self):
-        assert (
-            EMACrossover({"fast": 9, "slow": 21}).signal(
-                _df(
-                    {
-                        "ema_9": [10, 10, 10, 10, 12],
-                        "ema_21": [11, 11, 11, 11, 11],
-                        "close": [10.5] * 5,
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            == "BUY"
-        )
+        assert EMACrossover({"fast": 9, "slow": 21}).signal(
+            _df({
+                "ema_9": [10, 10, 10, 10, 12],
+                "ema_21": [11, 11, 11, 11, 11],
+                "close": [10.5] * 5,
+                "volume": [1000] * 5,
+            })
+        ).direction == "BUY"
 
     def test_sell(self):
-        assert (
-            EMACrossover({"fast": 9, "slow": 21}).signal(
-                _df(
-                    {
-                        "ema_9": [12, 12, 12, 12, 10],
-                        "ema_21": [11, 11, 11, 11, 11],
-                        "close": [11.5] * 5,
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            == "SELL"
-        )
+        assert EMACrossover({"fast": 9, "slow": 21}).signal(
+            _df({
+                "ema_9": [12, 12, 12, 12, 10],
+                "ema_21": [11, 11, 11, 11, 11],
+                "close": [11.5] * 5,
+                "volume": [1000] * 5,
+            })
+        ).direction == "SELL"
 
     def test_hold(self):
-        assert (
-            EMACrossover({"fast": 9, "slow": 21}).signal(
-                _df(
-                    {
-                        "ema_9": [12, 12, 12, 12, 12],
-                        "ema_21": [11, 11, 11, 11, 11],
-                        "close": [11.5] * 5,
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            == "HOLD"
-        )
+        assert EMACrossover({"fast": 9, "slow": 21}).signal(
+            _df({
+                "ema_9": [12, 12, 12, 12, 12],
+                "ema_21": [11, 11, 11, 11, 11],
+                "close": [11.5] * 5,
+                "volume": [1000] * 5,
+            })
+        ).direction == "HOLD"
 
     def test_short(self):
-        assert (
-            EMACrossover().signal(
-                _df({"ema_9": [12], "ema_21": [11], "close": [11.5]}, 1)
-            )
-            == "HOLD"
-        )
+        assert EMACrossover().signal(
+            _df({"ema_9": [12], "ema_21": [11], "close": [11.5]}, 1)
+        ).direction == "HOLD"
 
 
 class TestRSIBB:
@@ -93,7 +76,7 @@ class TestRSIBB:
                     }
                 )
             )
-            == "BUY"
+            .direction == "BUY"
         )
 
     def test_sell(self):
@@ -109,7 +92,7 @@ class TestRSIBB:
                     }
                 )
             )
-            == "SELL"
+            .direction == "SELL"
         )
 
 
@@ -126,7 +109,7 @@ class TestMACD:
                     }
                 )
             )
-            == "BUY"
+            .direction == "BUY"
         )
 
     def test_sell(self):
@@ -141,7 +124,7 @@ class TestMACD:
                     }
                 )
             )
-            == "SELL"
+            .direction == "SELL"
         )
 
 
@@ -159,7 +142,7 @@ class TestVWAP:
                     }
                 )
             )
-            == "BUY"
+            .direction == "BUY"
         )
 
 
@@ -175,7 +158,7 @@ class TestSuperTrend:
                     }
                 )
             )
-            == "BUY"
+            .direction == "BUY"
         )
 
     def test_sell(self):
@@ -189,7 +172,7 @@ class TestSuperTrend:
                     }
                 )
             )
-            == "SELL"
+            .direction == "SELL"
         )
 
 
@@ -208,7 +191,7 @@ class TestIchimoku:
                     }
                 )
             )
-            == "BUY"
+            .direction == "BUY"
         )
 
     def test_hold(self):
@@ -216,7 +199,7 @@ class TestIchimoku:
             IchimokuCloudBreak().signal(
                 _df({"close": [100, 101, 102], "volume": [1000] * 3})
             )
-            == "HOLD"
+            .direction == "HOLD"
         )
 
 
@@ -234,7 +217,7 @@ class TestDonchian:
                     }
                 )
             )
-            == "BUY"
+            .direction == "BUY"
         )
 
 
@@ -252,7 +235,7 @@ class TestADX:
                     }
                 )
             )
-            == "BUY"
+            .direction == "BUY"
         )
 
     def test_sell(self):
@@ -268,7 +251,7 @@ class TestADX:
                     }
                 )
             )
-            == "SELL"
+            .direction == "SELL"
         )
 
 
@@ -278,16 +261,14 @@ class TestCustom:
             CustomStrategy(
                 "T", [{"indicator": "rsi", "operator": "<", "value": 50}], []
             ).signal(_df({"rsi": [40, 45, 48], "close": [100, 101, 102]}))
-            == "BUY"
-        )
+        ).direction == "BUY"
 
     def test_sell(self):
         assert (
             CustomStrategy(
                 "T", [], [{"indicator": "rsi", "operator": ">", "value": 70}]
             ).signal(_df({"rsi": [60, 65, 72], "close": [100, 101, 102]}))
-            == "SELL"
-        )
+        ).direction == "SELL"
 
     def test_hold(self):
         assert (
@@ -296,8 +277,7 @@ class TestCustom:
                 [{"indicator": "rsi", "operator": "<", "value": 30}],
                 [{"indicator": "rsi", "operator": ">", "value": 70}],
             ).signal(_df({"rsi": [50, 50, 50], "close": [100, 101, 102]}))
-            == "HOLD"
-        )
+        ).direction == "HOLD"
 
     def test_cross_above(self):
         assert (
@@ -306,8 +286,7 @@ class TestCustom:
                 [{"indicator": "ema_9", "operator": "cross_above", "value": 10}],
                 [],
             ).signal(_df({"ema_9": [9, 10, 12], "close": [100, 101, 102]}))
-            == "BUY"
-        )
+        ).direction == "BUY"
 
     def test_cross_below(self):
         assert (
@@ -316,16 +295,14 @@ class TestCustom:
                 [],
                 [{"indicator": "ema_9", "operator": "cross_below", "value": 10}],
             ).signal(_df({"ema_9": [12, 11, 9], "close": [100, 101, 102]}))
-            == "SELL"
-        )
+        ).direction == "SELL"
 
     def test_missing(self):
         assert (
             CustomStrategy(
                 "T", [{"indicator": "rsi", "operator": "<", "value": 50}], []
             ).signal(_df({"close": [100, 101, 102]}))
-            == "HOLD"
-        )
+        ).direction == "HOLD"
 
 
 class TestBuild:
@@ -349,4 +326,4 @@ class TestBuild:
 
     def test_all_valid(self, computed_df):
         for sid, cls in STRATEGY_MAP.items():
-            assert cls({}).signal(computed_df) in ("BUY", "SELL", "HOLD"), sid
+            assert cls({}).signal(computed_df).direction.value in ("BUY", "SELL", "HOLD"), sid

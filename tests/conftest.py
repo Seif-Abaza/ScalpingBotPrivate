@@ -2,10 +2,22 @@
 import pytest
 import numpy as np
 import pandas as pd
+from unittest.mock import MagicMock
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from hypothesis import settings, HealthCheck
 from scalpx.database import Base
 from scalpx.models import Trade, Position
+
+# ---------------------------------------------------------------------------
+# Hypothesis project-wide profile
+# ---------------------------------------------------------------------------
+settings.register_profile(
+    "ci",
+    max_examples=100,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+settings.load_profile("ci")
 
 @pytest.fixture
 def sample_ohlcv():
@@ -76,3 +88,62 @@ def mock_exchange(mocker):
     m.exchange.amount_to_precision.return_value = "0.01"
     m.exchange.market.return_value = {"precision":{"amount":8}}
     return m
+
+
+# ---------------------------------------------------------------------------
+# BacktestEngine fixture
+# BacktestEngine may not exist yet; skip gracefully if the module is absent.
+# ---------------------------------------------------------------------------
+try:
+    from scalpx.backtest import BacktestEngine as _BacktestEngine  # noqa: F401
+    _BACKTEST_AVAILABLE = True
+except ImportError:
+    _BACKTEST_AVAILABLE = False
+
+
+@pytest.fixture
+def backtest_engine(risk_config):
+    """Return a BacktestEngine with a mock ExchangeManager and real sub-components.
+
+    Skips automatically when scalpx.backtest has not been implemented yet.
+    """
+    if not _BACKTEST_AVAILABLE:
+        pytest.skip("scalpx.backtest not available yet")
+
+    from scalpx.backtest import BacktestEngine
+    from scalpx.indicators import IndicatorEngine
+    from scalpx.risk import RiskManager
+
+    mock_em = MagicMock()
+    real_ind = IndicatorEngine()
+    real_rm = RiskManager(risk_config)
+    return BacktestEngine(mock_em, real_ind, real_rm)
+
+
+# ---------------------------------------------------------------------------
+# Flask test client fixture
+# Wraps the Flask `app` from run.py; skips if run.py cannot be imported.
+# ---------------------------------------------------------------------------
+try:
+    from run import app as _flask_app  # noqa: F401
+    _FLASK_AVAILABLE = True
+except ImportError:
+    _FLASK_AVAILABLE = False
+
+
+@pytest.fixture
+def flask_test_client():
+    """Return a Flask test client with TESTING mode and CSRF disabled.
+
+    Skips automatically when run.py cannot be imported (e.g. missing deps).
+    """
+    if not _FLASK_AVAILABLE:
+        pytest.skip("Flask app from run.py not available")
+
+    from run import app as flask_app
+
+    flask_app.config["TESTING"] = True
+    flask_app.config["WTF_CSRF_ENABLED"] = False
+
+    with flask_app.test_client() as client:
+        yield client
