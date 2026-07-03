@@ -303,17 +303,17 @@ class EMACrossover(StrategyBase):
     strategy_id = "ema_cross"
 
     def _generate(self, df: pd.DataFrame) -> SignalResult:
-        fast_period = self.params.get("fast", 9)
-        slow_period = self.params.get("slow", 21)
+        fast_period = self.params.get("fast", 9) # EMA Short period
+        slow_period = self.params.get("slow", 21) # EMA Long period
         fc, sc = f"ema_{fast_period}", f"ema_{slow_period}"
 
         if fc not in df.columns or sc not in df.columns:
             return SignalResult.hold(self.name, f"Missing columns: {fc}/{sc}")
 
-        cf = _safe_val(df[fc], -1)
-        cs = _safe_val(df[sc], -1)
-        pf = _safe_val(df[fc], -2)
-        ps = _safe_val(df[sc], -2)
+        cf = _safe_val(df[fc], -1) # Current fast EMA
+        cs = _safe_val(df[sc], -1) # Current slow EMA
+        pf = _safe_val(df[fc], -2) # Previous fast EMA
+        ps = _safe_val(df[sc], -2) # Previous slow EMA
 
         if any(v is None for v in [cf, cs, pf, ps]):
             return SignalResult.hold(self.name, "NaN in EMA values")

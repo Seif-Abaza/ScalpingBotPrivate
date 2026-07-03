@@ -2,7 +2,6 @@
 
 import os, time, logging, json
 from copy import deepcopy
-# import config
 from flask import Flask, render_template, jsonify, request
 from flask_socketio import SocketIO, emit
 from config import FLASK_SECRET, DEFAULT_RISK, DEFAULT_STRATEGIES, EXCHANGES
@@ -144,6 +143,8 @@ def api_status():
             "connected": s["connected"],
             "exchange_id": s["exchange_id"],
             "sandbox": s["sandbox"],
+            "api_key": saved.get("api_key"),
+            "api_secrit": saved.get("api_secret"),
             "trading_mode": s["trading_mode"],
             "account_mode": s["account_mode"],
             "balance": round(s["balance"], 2),
@@ -171,6 +172,8 @@ def api_status():
             ),
             "tcp_pairs": saved.get("tcp_pairs", []),
             "tcp_strategies": saved.get("tcp_strategies", []),
+            "tcp_strategy_ids": saved.get("tcp_strategy_ids", []),
+            "investment_amount": saved.get("investment_amount", 100),
             "suspended": bot.state.get("suspended", False),
         }
     )
@@ -183,12 +186,12 @@ def api_indicators():
 
 @app.route("/api/connect", methods=["POST"])
 def api_connect():
-    d = request.json
+    d = request.get_json(force=True, silent=True) or {}
     try:
         bot.connect(
             d["exchange"],
-            d["api_key"] or BYBIT_API_KEY,
-            d["api_secret"] or BYBIT_API_SECRET,
+            d["api_key"],
+            d["api_secret"],
             d.get("sandbox", False),
             d.get("trading_mode", "spot"),
         )
@@ -198,8 +201,8 @@ def api_connect():
         _save_settings(
             {
                 "exchange": ex,
-                "api_key": d["api_key"] or BYBIT_API_KEY,
-                "api_secret": d["api_secret"] or BYBIT_API_SECRET,
+                "api_key": d["api_key"],
+                "api_secret": d["api_secret"],
                 "sandbox": d.get("sandbox", False),
                 "trading_mode": d.get("trading_mode", "spot"),
                 "daily_target_pct": bot.state["daily_target_pct"],
@@ -216,7 +219,7 @@ def api_connect():
 def api_bot_start():
     if not bot.state["connected"]:
         return jsonify({"ok": False, "error": "Not connected"}), 400
-    d = request.json or {}
+    d = request.get_json(force=True, silent=True) or {}
     try:
         # Apply optional overrides from the TCP panel
         timeframe = d.get("timeframe")
@@ -264,13 +267,27 @@ def api_bot_resume():
 
 @app.route("/api/strategies", methods=["POST"])
 def api_strategies():
-    d = request.json
+    d = request.get_json(force=True, silent=True) or {}
+    action = d.get("action", "add")
     db = SessionLocal()
     try:
-        db.query(Strategy).delete()
-        for s in d.get("strategies", []):
-            db.add(Strategy.from_dict(s))
-        db.commit()
+        if action == "replace":
+            db.query(Strategy).delete()
+            for s in d.get("strategies", []):
+                db.add(Strategy.from_dict(s))
+            db.commit()
+        elif action == "add":
+            s = d.get("strategy")
+            if s:
+                db.add(Strategy.from_dict(s))
+                db.commit()
+        elif action == "delete":
+            strategy_id = d.get("id")
+            if strategy_id:
+                db.query(Strategy).filter(Strategy.id == strategy_id).delete()
+                db.commit()
+        else:
+            return jsonify({"ok": False, "error": f"Unknown action: {action}"}), 400
     finally:
         db.close()
     return jsonify({"ok": True})
@@ -278,7 +295,7 @@ def api_strategies():
 
 @app.route("/api/risk", methods=["POST"])
 def api_risk():
-    d = request.json
+    d = request.get_json(force=True, silent=True) or {}
     db = SessionLocal()
     try:
         rc = db.query(RiskConfig).filter_by(is_active=True).first()
@@ -294,7 +311,7 @@ def api_risk():
 
 @app.route("/api/settings", methods=["POST"])
 def api_settings():
-    d = request.json
+    d = request.get_json(force=True, silent=True) or {}
     bot.state["daily_target_pct"] = d.get(
         "daily_target_pct", bot.state["daily_target_pct"]
     )
@@ -315,6 +332,8 @@ def api_settings():
             "trading_timeframe": bot.state.get("trading_timeframe", "1m"),
             "tcp_pairs": d.get("tcp_pairs", []),
             "tcp_strategies": d.get("tcp_strategies", []),
+            "tcp_strategy_ids": d.get("tcp_strategy_ids", []),
+            "investment_amount": d.get("investment_amount", 100),
         }
     )
     return jsonify({"ok": True})
@@ -322,7 +341,7 @@ def api_settings():
 
 @app.route("/api/settings/validate", methods=["POST"])
 def api_settings_validate():
-    d = request.json
+    d = request.get_json(force=True, silent=True) or {}
     result = validate_exchange_keys(
         d.get("exchange", "bybit"),
         d.get("api_key", ""),
@@ -344,7 +363,7 @@ def api_settings_telegram():
                 "chat_id": bot.tg.chat_id if bot.tg else "",
             }
         )
-    d = request.json
+    d = request.get_json(force=True, silent=True) or {}
     token = d.get("bot_token", "").strip()
     chat_id = d.get("chat_id", "").strip()
     enabled = d.get("enabled", False)
@@ -374,7 +393,7 @@ def api_settings_telegram():
 def api_telegram_test():
     if not bot.tg:
         return jsonify({"ok": False, "error": "Telegram notifier not initialized"})
-    d = request.json or {}
+    d = request.get_json(force=True, silent=True) or {}
     token = d.get("bot_token", "").strip()
     chat_id = d.get("chat_id", "").strip()
     if not token or not chat_id:
@@ -419,7 +438,7 @@ def api_pairs():
 def api_indicators_compute():
     if not bot.em:
         return jsonify({"ok": False, "error": "Not connected to exchange"})
-    d = request.json or {}
+    d = request.get_json(force=True, silent=True) or {}
     symbol = d.get("symbol", "BTC/USDT")
     timeframe = d.get("timeframe", "15m")
     limit = d.get("limit", 200)
@@ -684,7 +703,7 @@ def api_analyze(symbol):
 def api_scan_pairs():
     if not bot.pa:
         return jsonify({"ok": True, "allocations": [], "error": "Not connected"})
-    d = request.json or {}
+    d = request.get_json(force=True, silent=True) or {}
     force_all = d.get("force_all", False)
     if force_all or not bot.state["selected_pairs"]:
         pairs = bot.pa.scan()
@@ -722,7 +741,7 @@ def api_trading_backtest():
                 pass
     if not bot.em:
         return jsonify({"ok": False, "error": "Not connected to exchange"}), 400
-    d = request.json or {}
+    d = request.get_json(force=True, silent=True) or {}
     pairs = d.get("pairs", [])
     strategies = d.get("strategies", [])
     timeframe = d.get("timeframe", "15m")
@@ -763,7 +782,7 @@ def api_trading_backtest():
     except ValueError as e:
         return jsonify({"ok": False, "error": str(e)}), 400
     except Exception as e:
-        log.error("Backtest error: %s", e, exc_info=True)
+        logging.getLogger("scalpx.run").error("Backtest error: %s", e, exc_info=True)
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
@@ -786,7 +805,7 @@ def api_trading_backtest_history():
 
 @app.route("/api/custom_strategy", methods=["POST"])
 def api_custom_strategy():
-    d = request.json
+    d = request.get_json(force=True, silent=True) or {}
     new_s = {
         "id": f"custom_{int(time.time())}",
         "name": d.get("name", "Custom"),

@@ -1,7 +1,7 @@
 """Main scalping bot engine."""
 
 import threading, time, logging, json
-from datetime import datetime
+from datetime import datetime, timezone
 import pandas as pd
 from scalpx.exchange import ExchangeManager
 from scalpx.indicators import IndicatorEngine
@@ -486,7 +486,7 @@ class ScalpingBot:
             "stop_loss": round(sl, 8),
             "take_profit": round(tp, 8),
             "strategy": strat_name,
-            "opened_at": datetime.utcnow().isoformat(),
+            "opened_at": datetime.now(timezone.utc).isoformat(),
             "unrealized_pnl": 0.0,
             "entry_info": entry_info,
         }
@@ -517,7 +517,7 @@ class ScalpingBot:
         trade = {
             **pos,
             "pnl": round(pnl, 4),
-            "closed_at": datetime.utcnow().isoformat(),
+            "closed_at": datetime.now(timezone.utc).isoformat(),
         }
         self.state["trade_history"].append(trade)
         self.state["daily_pnl"] += pnl
@@ -529,7 +529,7 @@ class ScalpingBot:
             self.state["losses"] += 1
         self.state["pnl_history"].append(
             {
-                "time": datetime.utcnow().strftime("%H:%M:%S"),
+                "time": datetime.now(timezone.utc).strftime("%H:%M:%S"),
                 "cum_pnl": round(self.state["daily_pnl"], 2),
             }
         )
@@ -542,7 +542,7 @@ class ScalpingBot:
                 )
                 dbt.pnl = round(pnl, 4)
                 dbt.status = "closed"
-                dbt.closed_at = datetime.utcnow()
+                dbt.closed_at = datetime.now(timezone.utc)
                 db.commit()
             db.query(Position).filter_by(trade_id=pos.get("db_trade_id")).delete()
             db.commit()
@@ -591,11 +591,38 @@ class ScalpingBot:
                 pos["unrealized_pnl"] = round(
                     (price - pos["entry_price"]) * pos["size"], 4
                 )
+                pos["highest_price"] = max(
+                    pos.get("highest_price", pos["entry_price"]), price
+                )
+                pos["lowest_price"] = min(
+                    pos.get("lowest_price", pos["entry_price"]), price
+                )
             else:
                 pos["unrealized_pnl"] = round(
                     (pos["entry_price"] - price) * pos["size"], 4
                 )
+                pos["highest_price"] = max(
+                    pos.get("highest_price", pos["entry_price"]), price
+                )
+                pos["lowest_price"] = min(
+                    pos.get("lowest_price", pos["entry_price"]), price
+                )
             pos["stop_loss"] = round(self.rm.update_trailing_stop(pos, price), 8)
+            db_id = pos.get("db_trade_id")
+            if db_id:
+                try:
+                    db = SessionLocal()
+                    db.query(Position).filter_by(trade_id=db_id).update(
+                        {
+                            "highest_price": pos["highest_price"],
+                            "lowest_price": pos["lowest_price"],
+                        }
+                    )
+                    db.commit()
+                except Exception as e:
+                    log.error("Failed to persist price extremes: %s", e)
+                finally:
+                    db.close()
             hit_sl = (pos["side"] == "buy" and price <= pos["stop_loss"]) or (
                 pos["side"] == "sell" and price >= pos["stop_loss"]
             )
@@ -611,7 +638,7 @@ class ScalpingBot:
     def _save_allocations(self, allocs):
         db = SessionLocal()
         try:
-            today = datetime.utcnow().date()
+            today = datetime.now(timezone.utc).date()
             for a in allocs:
                 db.add(
                     CoinAllocation(
