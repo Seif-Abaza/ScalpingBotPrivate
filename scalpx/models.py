@@ -69,6 +69,55 @@ class Trade(Base):
         return d
 
 
+class TradeLog(Base):
+    """Event-by-event trade log with full indicator snapshots."""
+
+    __tablename__ = "trade_logs"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    trade_id = Column(Integer, ForeignKey("trades.id"), nullable=False, index=True)
+    event_type = Column(
+        String(30), nullable=False, index=True
+    )  # entry, exit, stop_loss, take_profit, trailing_stop
+    symbol = Column(String(30), nullable=False, index=True)
+    side = Column(String(10), nullable=True)
+    price = Column(Float, nullable=False)
+    size = Column(Float, nullable=True)
+    pnl = Column(Float, nullable=True)
+    pnl_pct = Column(Float, nullable=True)
+    strategy = Column(String(60), nullable=True)
+    indicator_snapshot_json = Column(
+        Text, nullable=True
+    )  # Full indicator state at event time
+    metadata_json = Column(Text, nullable=True)  # Additional event-specific data
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    def to_dict(self):
+        d = {
+            "id": self.id,
+            "trade_id": self.trade_id,
+            "event_type": self.event_type,
+            "symbol": self.symbol,
+            "side": self.side,
+            "price": self.price,
+            "size": self.size,
+            "pnl": self.pnl,
+            "pnl_pct": self.pnl_pct,
+            "strategy": self.strategy,
+            "created_at": str(self.created_at) if self.created_at else None,
+        }
+        if self.indicator_snapshot_json:
+            try:
+                d["indicator_snapshot"] = json.loads(self.indicator_snapshot_json)
+            except (json.JSONDecodeError, TypeError):
+                d["indicator_snapshot"] = None
+        if self.metadata_json:
+            try:
+                d["metadata"] = json.loads(self.metadata_json)
+            except (json.JSONDecodeError, TypeError):
+                d["metadata"] = None
+        return d
+
+
 class Position(Base):
     __tablename__ = "positions"
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -162,6 +211,7 @@ class Strategy(Base):
 class RiskConfig(Base):
     __tablename__ = "risk_configs"
     id = Column(Integer, primary_key=True, autoincrement=True)
+    investment_amount = Column(Float, default=100.0)
     max_risk_per_trade = Column(Float, default=1.0)
     daily_loss_limit = Column(Float, default=3.0)
     max_drawdown = Column(Float, default=10.0)
@@ -175,6 +225,7 @@ class RiskConfig(Base):
 
     def to_dict(self):
         return {
+            "investment_amount": self.investment_amount,
             "max_risk_per_trade": self.max_risk_per_trade,
             "daily_loss_limit": self.daily_loss_limit,
             "max_drawdown": self.max_drawdown,
@@ -253,14 +304,14 @@ class CoinAllocation(Base):
 class BacktestResult(Base):
     __tablename__ = "backtest_results"
     id = Column(Integer, primary_key=True, autoincrement=True)
-    pairs_json = Column(Text, nullable=False)          # JSON list of pair strings
-    strategies_json = Column(Text, nullable=False)     # JSON list of strategy IDs
+    pairs_json = Column(Text, nullable=False)  # JSON list of pair strings
+    strategies_json = Column(Text, nullable=False)  # JSON list of strategy IDs
     timeframe = Column(String(10), nullable=False)
     limit_candles = Column(Integer, default=500)
     total_trades = Column(Integer, default=0)
-    win_rate = Column(Float, default=0.0)              # 0.0 – 100.0
+    win_rate = Column(Float, default=0.0)  # 0.0 – 100.0
     total_pnl = Column(Float, default=0.0)
-    max_drawdown = Column(Float, default=0.0)          # 0.0 – 100.0
+    max_drawdown = Column(Float, default=0.0)  # 0.0 – 100.0
     sharpe_ratio = Column(Float, default=0.0)
     skipped_pairs_json = Column(Text, default="[]")
     created_at = Column(DateTime, default=datetime.utcnow, index=True)

@@ -12,8 +12,14 @@ build/
 htmlcov/
 .coverage
 data/
+plans/
+tests/
 .omo/
 .pytest_cache/
 .ruff_cache/
 .vscode/
-.kiro/
+.kiro
+.kiro/specs
+.hive/
+.mypy_cache
+.handoff/

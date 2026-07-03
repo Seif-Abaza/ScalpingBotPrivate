@@ -11,11 +11,10 @@ FLASK_SECRET = os.getenv("FLASK_SECRET", os.urandom(24).hex())
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
+BYBIT_API_KEY = os.getenv("BYBIT_API_KEY")
+BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET")
+
 EXCHANGES = {
-    "binance": {
-        "api_key": os.getenv("BINANCE_API_KEY", ""),
-        "api_secret": os.getenv("BINANCE_API_SECRET", ""),
-    },
     "bybit": {
         "api_key": os.getenv("BYBIT_API_KEY", ""),
         "api_secret": os.getenv("BYBIT_API_SECRET", ""),
@@ -23,6 +22,7 @@ EXCHANGES = {
 }
 
 DEFAULT_RISK = {
+    "investment_amount": 100.0,
     "max_risk_per_trade": 1.0,
     "daily_loss_limit": 3.0,
     "max_drawdown": 10.0,

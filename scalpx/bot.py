@@ -10,7 +10,7 @@ from scalpx.risk import RiskManager
 from scalpx.allocator import ProfitAllocator
 from scalpx.telegram import TelegramNotifier
 from scalpx.database import SessionLocal
-from scalpx.models import Trade, Position, CoinAllocation
+from scalpx.models import Trade, Position, CoinAllocation, TradeLog
 
 log = logging.getLogger("scalpx.bot")
 
@@ -99,10 +99,11 @@ class ScalpingBot:
         self._running = False
         self._thread = None
         self._emit = emit_fn or (lambda *a: None)
+        self._tick_count = 0
         self.state = {
             "running": False,
             "connected": False,
-            "exchange_id": "binance",
+            "exchange_id": "bybit",
             "sandbox": True,
             "trading_mode": "spot",
             "account_mode": "percentage",
@@ -218,17 +219,135 @@ class ScalpingBot:
                     self._scan_pair(sym)
                 except Exception as e:
                     log.error("Scan %s: %s", sym, e)
+        self._tick_count += 1
+        if self._tick_count % 3 == 0:
+            self._emit_indicators()
         self._emit_state()
+
+    def _emit_indicators(self):
+        """Broadcast live indicator values for selected pairs via SocketIO."""
+        timeframe = self.state.get("trading_timeframe", "1m")
+        ind_keys = [
+            "ema_21",
+            "ema_55",
+            "rsi",
+            "rsi_7",
+            "macd",
+            "macd_signal",
+            "macd_hist",
+            "bb_upper",
+            "bb_middle",
+            "bb_lower",
+            "bb_pctb",
+            "atr",
+            "stoch_k",
+            "stoch_d",
+            "adx",
+            "vol_ratio",
+            "supertrend_10_3.0",
+            "supertrend_direction_10_3.0",
+        ]
+        for sym in list(self.state.get("selected_pairs", [])):
+            try:
+                df = self.em.fetch_ohlcv(sym, timeframe, 200)
+                if df is None or len(df) < 55:
+                    continue
+                df = self.ind.compute(df)
+                last = df.iloc[-1]
+                indicators = {"close": round(float(last["close"]), 6)}
+                for key in ind_keys:
+                    if key in df.columns:
+                        val = last[key]
+                        indicators[key] = (
+                            round(float(val), 6) if not pd.isna(val) else None
+                        )
+                self._emit(
+                    "indicator_update", {"symbol": sym, "indicators": indicators}
+                )
+            except Exception as e:
+                log.error("Indicator emit %s: %s", sym, e)
+
+    def _log_trade_event(
+        self,
+        trade_id,
+        event_type,
+        symbol,
+        side,
+        price,
+        size=None,
+        pnl=None,
+        pnl_pct=None,
+        strategy=None,
+        indicator_snapshot=None,
+        metadata=None,
+    ):
+        """Persist an event-by-event trade log entry with full indicator snapshot."""
+        db = SessionLocal()
+        try:
+            db.add(
+                TradeLog(
+                    trade_id=trade_id,
+                    event_type=event_type,
+                    symbol=symbol,
+                    side=side,
+                    price=price,
+                    size=size,
+                    pnl=round(pnl, 4) if pnl is not None else None,
+                    pnl_pct=round(pnl_pct, 4) if pnl_pct is not None else None,
+                    strategy=strategy,
+                    indicator_snapshot_json=json.dumps(indicator_snapshot)
+                    if indicator_snapshot
+                    else None,
+                    metadata_json=json.dumps(metadata) if metadata else None,
+                )
+            )
+            db.commit()
+        except Exception as e:
+            log.error("TradeLog write failed: %s", e)
+        finally:
+            db.close()
+
+    _HIGHER_TF = {
+        "1m": "5m",
+        "3m": "15m",
+        "5m": "15m",
+        "15m": "1h",
+        "30m": "4h",
+        "1h": "4h",
+        "4h": "1d",
+        "1d": "1w",
+    }
+
+    def _get_higher_tf_trend(self, symbol):
+        tf = self._HIGHER_TF.get(self.state.get("trading_timeframe", "1m"), "1h")
+        try:
+            df = self.em.fetch_ohlcv(symbol, tf, 100)
+            if df is None or len(df) < 55:
+                return None
+            df = self.ind.compute(df)
+            ema21 = float(df["ema_21"].iloc[-1])
+            ema55 = float(df["ema_55"].iloc[-1])
+            if pd.isna(ema21) or pd.isna(ema55):
+                return None
+            if ema21 > ema55 * 1.001:
+                return "BUY"
+            elif ema55 > ema21 * 1.001:
+                return "SELL"
+            return "HOLD"
+        except Exception as e:
+            log.error("Higher TF trend %s: %s", symbol, e)
+            return None
 
     def _scan_pair(self, symbol):
         df = self.em.fetch_ohlcv(symbol, self.state.get("trading_timeframe", "1m"), 200)
         if df is None or len(df) < 55:
             return
         df = self.ind.compute(df)
+        higher_tf_trend = self._get_higher_tf_trend(symbol)
         for strat in self.strategies:
-            sig = strat.signal(df)
+            sig = strat.signal(df, pair=symbol, higher_tf_trend=higher_tf_trend)
             # Handle both SignalResult objects and plain strings
-            direction = sig.direction.value if hasattr(sig, 'direction') else str(sig)
+            direction = sig.direction.value if hasattr(sig, "direction") else str(sig)
             if direction == "BUY":
                 self._open_position(symbol, "buy", df, strat.name)
             elif direction == "SELL":
@@ -261,6 +380,32 @@ class ScalpingBot:
         if size <= 0:
             return
         try:
+            market = self.em.exchange.markets.get(symbol, {})
+            limits = market.get("limits", {})
+            amount_limits = limits.get("amount", {})
+            max_amount = amount_limits.get("max")
+            min_amount = amount_limits.get("min")
+            if max_amount is not None and size > max_amount:
+                log.warning(
+                    "Size %.6f exceeds max %.6f for %s — capping",
+                    size,
+                    max_amount,
+                    symbol,
+                )
+                size = float(self.em.exchange.amount_to_precision(symbol, max_amount))
+            if min_amount is not None and size < min_amount:
+                log.warning(
+                    "Size %.6f below min %.6f for %s — skipping",
+                    size,
+                    min_amount,
+                    symbol,
+                )
+                return
+        except Exception as e:
+            log.error("Limits check failed for %s: %s", symbol, e)
+        if size <= 0:
+            return
+        try:
             order = (
                 self.em.market_buy(symbol, size)
                 if side == "buy"
@@ -268,7 +413,9 @@ class ScalpingBot:
             )
         except Exception as e:
             log.error("Order failed %s %s: %s", side, symbol, e)
-            self._emit("bot_error", {"message": f"Order failed {side} {symbol}: {str(e)}"})
+            self._emit(
+                "bot_error", {"message": f"Order failed {side} {symbol}: {str(e)}"}
+            )
             return
 
         entry_info = _build_entry_info(df, side, strat_name)
@@ -313,6 +460,22 @@ class ScalpingBot:
         finally:
             db.close()
 
+        self._log_trade_event(
+            trade_id=trade.id,
+            event_type="open",
+            symbol=symbol,
+            side=side,
+            price=price,
+            size=size,
+            strategy=strat_name,
+            indicator_snapshot=entry_info,
+            metadata={
+                "stop_loss": sl,
+                "take_profit": tp,
+                "order_id": order.get("id", ""),
+            },
+        )
+
         pos = {
             "id": order.get("id", str(time.time())),
             "db_trade_id": trade.id,
@@ -344,7 +507,7 @@ class ScalpingBot:
         except Exception as e:
             log.error("Telegram notify failed: %s", e)
 
-    def _close_position(self, pos, side):
+    def _close_position(self, pos, side, reason="signal"):
         try:
             self.em.close_position(pos["symbol"], side, pos["size"])
         except Exception as e:
@@ -385,6 +548,29 @@ class ScalpingBot:
             db.commit()
         finally:
             db.close()
+
+        pnl_pct = (
+            (pnl / (pos["entry_price"] * pos["size"]) * 100)
+            if pos["size"] and pos["entry_price"]
+            else 0.0
+        )
+        self._log_trade_event(
+            trade_id=pos.get("db_trade_id"),
+            event_type="close",
+            symbol=pos["symbol"],
+            side=pos["side"],
+            price=pos["entry_price"] + (pnl / pos["size"] if pos["size"] else 0),
+            size=pos["size"],
+            pnl=pnl,
+            pnl_pct=pnl_pct,
+            strategy=pos.get("strategy"),
+            indicator_snapshot=pos.get("entry_info"),
+            metadata={
+                "exit_reason": reason,
+                "stop_loss": pos["stop_loss"],
+                "take_profit": pos["take_profit"],
+            },
+        )
         self.state["open_positions"].remove(pos)
         self._emit("trade_closed", trade)
 
@@ -417,9 +603,10 @@ class ScalpingBot:
                 pos["side"] == "sell" and price <= pos["take_profit"]
             )
             if hit_sl or hit_tp:
-                to_close.append(pos)
-        for pos in to_close:
-            self._close_position(pos, "sell" if pos["side"] == "buy" else "buy")
+                reason = "stop_loss" if hit_sl else "take_profit"
+                to_close.append((pos, reason))
+        for pos, reason in to_close:
+            self._close_position(pos, "sell" if pos["side"] == "buy" else "buy", reason)
 
     def _save_allocations(self, allocs):
         db = SessionLocal()

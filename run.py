@@ -2,11 +2,12 @@
 
 import os, time, logging, json
 from copy import deepcopy
+# import config
 from flask import Flask, render_template, jsonify, request
 from flask_socketio import SocketIO, emit
 from config import FLASK_SECRET, DEFAULT_RISK, DEFAULT_STRATEGIES, EXCHANGES
 from scalpx.database import init_db, SessionLocal
-from scalpx.models import Trade, RiskConfig, Strategy, DailyPnl, BotState
+from scalpx.models import Trade, TradeLog, RiskConfig, Strategy, DailyPnl, BotState
 from scalpx.indicators import IndicatorEngine
 from scalpx.bot import ScalpingBot
 from scalpx.exchange import validate_exchange_keys
@@ -21,7 +22,13 @@ logging.basicConfig(
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = FLASK_SECRET
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading", ping_timeout=5, ping_interval=10)
+socketio = SocketIO(
+    app,
+    cors_allowed_origins="*",
+    async_mode="eventlet",
+    ping_timeout=5,
+    ping_interval=10,
+)
 init_db()
 
 
@@ -92,7 +99,7 @@ def _apply_saved_settings():
             "selected_pairs", bot.state["selected_pairs"]
         )
         if saved.get("api_key") and saved.get("api_secret"):
-            ex = saved.get("exchange", "binance")
+            ex = saved.get("exchange", "bybit")
             EXCHANGES.setdefault(ex, {})["api_key"] = saved["api_key"]
             EXCHANGES[ex]["api_secret"] = saved["api_secret"]
         if saved.get("telegram_bot_token") and saved.get("telegram_chat_id"):
@@ -159,7 +166,9 @@ def api_status():
             "telegram_enabled": bot.tg.enabled if bot.tg else False,
             "telegram_chat_id": bot.tg.chat_id if bot.tg else "",
             "telegram_token_set": bool(bot.tg.bot_token) if bot.tg else False,
-            "trading_timeframe": saved.get("trading_timeframe", bot.state.get("trading_timeframe", "1m")),
+            "trading_timeframe": saved.get(
+                "trading_timeframe", bot.state.get("trading_timeframe", "1m")
+            ),
             "tcp_pairs": saved.get("tcp_pairs", []),
             "tcp_strategies": saved.get("tcp_strategies", []),
             "suspended": bot.state.get("suspended", False),
@@ -178,8 +187,8 @@ def api_connect():
     try:
         bot.connect(
             d["exchange"],
-            d["api_key"],
-            d["api_secret"],
+            d["api_key"] or BYBIT_API_KEY,
+            d["api_secret"] or BYBIT_API_SECRET,
             d.get("sandbox", False),
             d.get("trading_mode", "spot"),
         )
@@ -189,8 +198,8 @@ def api_connect():
         _save_settings(
             {
                 "exchange": ex,
-                "api_key": d["api_key"],
-                "api_secret": d["api_secret"],
+                "api_key": d["api_key"] or BYBIT_API_KEY,
+                "api_secret": d["api_secret"] or BYBIT_API_SECRET,
                 "sandbox": d.get("sandbox", False),
                 "trading_mode": d.get("trading_mode", "spot"),
                 "daily_target_pct": bot.state["daily_target_pct"],
@@ -315,7 +324,7 @@ def api_settings():
 def api_settings_validate():
     d = request.json
     result = validate_exchange_keys(
-        d.get("exchange", "binance"),
+        d.get("exchange", "bybit"),
         d.get("api_key", ""),
         d.get("api_secret", ""),
         d.get("sandbox", False),
@@ -696,6 +705,22 @@ def api_scan_pairs():
 @app.route("/api/trading/backtest", methods=["POST"])
 def api_trading_backtest():
     if not bot.em:
+        saved = _load_settings()
+        ex = saved.get("exchange", "bybit")
+        api_key = EXCHANGES.get(ex, {}).get("api_key", "")
+        api_secret = EXCHANGES.get(ex, {}).get("api_secret", "")
+        if api_key and api_secret:
+            try:
+                bot.connect(
+                    ex,
+                    api_key,
+                    api_secret,
+                    saved.get("sandbox", False),
+                    saved.get("trading_mode", "spot"),
+                )
+            except Exception:
+                pass
+    if not bot.em:
         return jsonify({"ok": False, "error": "Not connected to exchange"}), 400
     d = request.json or {}
     pairs = d.get("pairs", [])
@@ -712,7 +737,9 @@ def api_trading_backtest():
     all_strats = _get_strategies()
     strategy_cfgs = [s for s in all_strats if s.get("id") in strategies]
     if not strategy_cfgs:
-        return jsonify({"ok": False, "error": f"No matching strategies found for: {strategies}"}), 400
+        return jsonify(
+            {"ok": False, "error": f"No matching strategies found for: {strategies}"}
+        ), 400
 
     try:
         engine = BacktestEngine(bot.em, bot.ind, RiskManager(_get_risk()))
@@ -727,7 +754,12 @@ def api_trading_backtest():
             return jsonify(result), 400
         return jsonify(result)
     except BacktestTimeoutError:
-        return jsonify({"ok": False, "error": "Backtest timed out — try fewer pairs or a higher timeframe"}), 408
+        return jsonify(
+            {
+                "ok": False,
+                "error": "Backtest timed out — try fewer pairs or a higher timeframe",
+            }
+        ), 408
     except ValueError as e:
         return jsonify({"ok": False, "error": str(e)}), 400
     except Exception as e:
@@ -740,6 +772,7 @@ def api_trading_backtest_history():
     db = SessionLocal()
     try:
         from scalpx.models import BacktestResult
+
         records = (
             db.query(BacktestResult)
             .order_by(BacktestResult.created_at.desc())
@@ -768,6 +801,7 @@ def api_custom_strategy():
         db.commit()
     finally:
         db.close()
+    bot.configure(_get_strategies(), _get_risk())
     return jsonify({"ok": True, "strategy": new_s})
 
 
@@ -788,7 +822,65 @@ def api_trades():
         query = db.query(Trade)
         if selected:
             query = query.filter(Trade.symbol.in_(selected))
-        return jsonify([t.to_dict() for t in query.order_by(Trade.id.desc()).limit(200).all()])
+        return jsonify(
+            [t.to_dict() for t in query.order_by(Trade.id.desc()).limit(200).all()]
+        )
+    finally:
+        db.close()
+
+
+@app.route("/api/trades/log")
+def api_trades_log():
+    db = SessionLocal()
+    try:
+        page = request.args.get("page", 1, type=int)
+        per_page = request.args.get("per_page", 50, type=int)
+        per_page = min(per_page, 200)
+
+        query = db.query(TradeLog)
+
+        symbol = request.args.get("symbol")
+        if symbol:
+            query = query.filter(TradeLog.symbol == symbol)
+
+        event_type = request.args.get("event_type")
+        if event_type:
+            query = query.filter(TradeLog.event_type == event_type)
+
+        strategy = request.args.get("strategy")
+        if strategy:
+            query = query.filter(TradeLog.strategy == strategy)
+
+        trade_id = request.args.get("trade_id", type=int)
+        if trade_id:
+            query = query.filter(TradeLog.trade_id == trade_id)
+
+        date_from = request.args.get("date_from")
+        if date_from:
+            query = query.filter(TradeLog.created_at >= date_from)
+
+        date_to = request.args.get("date_to")
+        if date_to:
+            query = query.filter(TradeLog.created_at <= date_to)
+
+        total = query.count()
+        logs = (
+            query.order_by(TradeLog.id.desc())
+            .offset((page - 1) * per_page)
+            .limit(per_page)
+            .all()
+        )
+
+        return jsonify(
+            {
+                "ok": True,
+                "logs": [log.to_dict() for log in logs],
+                "total": total,
+                "page": page,
+                "per_page": per_page,
+                "pages": (total + per_page - 1) // per_page,
+            }
+        )
     finally:
         db.close()
 
@@ -837,6 +929,11 @@ def on_connect():
 @socketio.on("request_state")
 def on_req():
     bot._emit_state()
+
+
+@socketio.on("request_indicators")
+def on_req_indicators():
+    bot._emit_indicators()
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ Changes from v1:
 - Scalping-optimized default parameters
 - Per-strategy logging for debugging
 """
+
 import pandas as pd
 import logging
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ log = logging.getLogger("scalpx.strategies")
 
 # ─── Signal Types ────────────────────────────────────────────────────────────
 
+
 class Direction(str, Enum):
     BUY = "BUY"
     SELL = "SELL"
@@ -30,6 +32,7 @@ class Direction(str, Enum):
 @dataclass
 class SignalResult:
     """Structured signal output with confidence and reasoning."""
+
     direction: Direction
     confidence: int  # 0-100
     reason: str
@@ -55,7 +58,36 @@ class SignalResult:
         return SignalResult(Direction.HOLD, 0, reason, strategy_name)
 
 
+@dataclass
+class SignalQuality:
+    """Quality metrics for a trading signal.
+
+    Attributes:
+        volume_alignment: Volume supports the signal (0.0-1.0).
+        trend_strength: Higher-TF trend alignment (0.0-1.0).
+        indicator_consistency: How many indicators agree (0.0-1.0).
+        volatility_regime: Current volatility context (0.0=low, 0.5=normal, 1.0=high).
+        overall_score: Weighted composite quality score (0-100).
+    """
+
+    volume_alignment: float = 0.0
+    trend_strength: float = 0.0
+    indicator_consistency: float = 0.0
+    volatility_regime: float = 0.5
+    overall_score: int = 0
+
+    def to_dict(self) -> dict:
+        return {
+            "volume_alignment": round(self.volume_alignment, 3),
+            "trend_strength": round(self.trend_strength, 3),
+            "indicator_consistency": round(self.indicator_consistency, 3),
+            "volatility_regime": round(self.volatility_regime, 3),
+            "overall_score": self.overall_score,
+        }
+
+
 # ─── Helper Utilities ────────────────────────────────────────────────────────
+
 
 def _safe_val(series: pd.Series, offset: int = -1) -> Optional[float]:
     """Safely get a value from a series, returning None if NaN or out of bounds."""
@@ -107,11 +139,12 @@ def _check_higher_tf_trend(higher_tf_trend: Optional[str], direction: Direction)
     if higher_tf_trend == direction.value:
         return 15  # Aligned — boost confidence
     if higher_tf_trend == "HOLD":
-        return 0   # Neutral — no change
-    return -20     # Against trend — reduce confidence
+        return 0  # Neutral — no change
+    return -20  # Against trend — reduce confidence
 
 
 # ─── Cooldown Manager ───────────────────────────────────────────────────────
+
 
 class SignalCooldown:
     """Prevents rapid alternating signals on the same strategy/pair.
@@ -129,8 +162,9 @@ class SignalCooldown:
     def _key(self, strategy_id: str, pair: str) -> str:
         return f"{strategy_id}:{pair}"
 
-    def check(self, strategy_id: str, pair: str, direction: Direction,
-              current_idx: int) -> bool:
+    def check(
+        self, strategy_id: str, pair: str, direction: Direction, current_idx: int
+    ) -> bool:
         """Returns True if the signal is allowed (not in cooldown)."""
         if direction == Direction.HOLD:
             return True
@@ -148,13 +182,15 @@ class SignalCooldown:
             return False
         return True
 
-    def record(self, strategy_id: str, pair: str, direction: Direction,
-               current_idx: int):
+    def record(
+        self, strategy_id: str, pair: str, direction: Direction, current_idx: int
+    ):
         key = self._key(strategy_id, pair)
         self._last_signal[key] = {"direction": direction, "idx": current_idx}
 
 
 # ─── Base Strategy ──────────────────────────────────────────────────────────
+
 
 class StrategyBase:
     """Base class for all strategies.
@@ -163,16 +199,21 @@ class StrategyBase:
     The public `signal()` method handles volume filtering, higher-TF
     confirmation, cooldown, and logging.
     """
+
     name: str = "Base"
     strategy_id: str = "base"
 
     def __init__(self, params: Optional[Dict] = None):
         self.params = params or {}
 
-    def signal(self, df: pd.DataFrame, pair: str = "UNKNOWN",
-               higher_tf_trend: Optional[str] = None,
-               cooldown: Optional[SignalCooldown] = None,
-               candle_idx: int = 0) -> SignalResult:
+    def signal(
+        self,
+        df: pd.DataFrame,
+        pair: str = "UNKNOWN",
+        higher_tf_trend: Optional[str] = None,
+        cooldown: Optional[SignalCooldown] = None,
+        candle_idx: int = 0,
+    ) -> SignalResult:
         """Generate a signal with all scalping filters applied.
 
         Args:
@@ -201,8 +242,10 @@ class StrategyBase:
             raw.confidence = max(0, raw.confidence - confidence_penalty)
             raw.reason += " | Low volume warning"
             if raw.confidence < 30:
-                return SignalResult.hold(self.name,
-                    f"Blocked: {raw.reason} (confidence too low after volume penalty)")
+                return SignalResult.hold(
+                    self.name,
+                    f"Blocked: {raw.reason} (confidence too low after volume penalty)",
+                )
 
         # Step 3: Higher timeframe alignment
         tf_mod = _check_higher_tf_trend(higher_tf_trend, raw.direction)
@@ -211,23 +254,32 @@ class StrategyBase:
             raw.reason += f" | Against higher TF trend ({higher_tf_trend})"
 
         # Step 4: Cooldown check
-        if cooldown and not cooldown.check(self.strategy_id, pair,
-                                            raw.direction, candle_idx):
-            return SignalResult.hold(self.name,
-                f"Blocked by cooldown (last signal was too recent)")
+        if cooldown and not cooldown.check(
+            self.strategy_id, pair, raw.direction, candle_idx
+        ):
+            return SignalResult.hold(
+                self.name, f"Blocked by cooldown (last signal was too recent)"
+            )
 
         # Step 5: Minimum confidence threshold
         min_conf = self.params.get("min_confidence", 40)
         if raw.confidence < min_conf:
-            return SignalResult.hold(self.name,
-                f"Confidence {raw.confidence} below threshold {min_conf}")
+            return SignalResult.hold(
+                self.name, f"Confidence {raw.confidence} below threshold {min_conf}"
+            )
 
         # Step 6: Record signal in cooldown
         if cooldown:
             cooldown.record(self.strategy_id, pair, raw.direction, candle_idx)
 
-        log.debug("[%s] %s %s conf=%d reason=%s",
-                  pair, self.name, raw.direction.value, raw.confidence, raw.reason)
+        log.debug(
+            "[%s] %s %s conf=%d reason=%s",
+            pair,
+            self.name,
+            raw.direction.value,
+            raw.confidence,
+            raw.reason,
+        )
         return raw
 
     def _generate(self, df: pd.DataFrame) -> SignalResult:
@@ -237,6 +289,7 @@ class StrategyBase:
 
 # ─── Built-in Strategies ─────────────────────────────────────────────────────
 
+
 class EMACrossover(StrategyBase):
     """EMA Crossover (9/21) — Scalping-optimized.
 
@@ -245,6 +298,7 @@ class EMACrossover(StrategyBase):
     - Added slope filter (both EMAs should be trending in signal direction)
     - Confidence scales with EMA separation and alignment
     """
+
     name = "EMA Crossover (9/21)"
     strategy_id = "ema_cross"
 
@@ -269,23 +323,31 @@ class EMACrossover(StrategyBase):
         spread_pct = abs(cf - cs) / price * 100
         min_spread = self.params.get("min_spread_pct", 0.05)
         if spread_pct < min_spread:
-            return SignalResult.hold(self.name,
-                f"EMA spread {spread_pct:.3f}% below {min_spread}% — market choppy")
+            return SignalResult.hold(
+                self.name,
+                f"EMA spread {spread_pct:.3f}% below {min_spread}% — market choppy",
+            )
 
         # Confidence based on spread magnitude
         spread_score = min(30, int(spread_pct / 0.1 * 10))
 
         if _crossed_above(cf, pf, cs, ps):
             conf = 55 + spread_score
-            return SignalResult(Direction.BUY, min(90, conf),
+            return SignalResult(
+                Direction.BUY,
+                min(90, conf),
                 f"EMA {fast_period} crossed above {slow_period} (spread={spread_pct:.3f}%)",
-                self.name)
+                self.name,
+            )
 
         if _crossed_below(cf, pf, cs, ps):
             conf = 55 + spread_score
-            return SignalResult(Direction.SELL, min(90, conf),
+            return SignalResult(
+                Direction.SELL,
+                min(90, conf),
                 f"EMA {fast_period} crossed below {slow_period} (spread={spread_pct:.3f}%)",
-                self.name)
+                self.name,
+            )
 
         return SignalResult.hold(self.name, "No crossover detected")
 
@@ -298,6 +360,7 @@ class RSIBBReversion(StrategyBase):
     - Added RSI momentum check (RSI should be turning, not just at level)
     - Confidence scales with RSI extremity and BB proximity
     """
+
     name = "RSI + BB Reversion"
     strategy_id = "rsi_reversion"
 
@@ -340,20 +403,29 @@ class RSIBBReversion(StrategyBase):
             rsi_score = max(0, (lo - rsi_p) * 2)  # Deeper oversold = higher score
             bb_score = int((1 - (close - bl) / bb_range) * 30) if close >= bl else 30
             conf = 50 + rsi_score + bb_score
-            return SignalResult(Direction.BUY, min(95, conf),
+            return SignalResult(
+                Direction.BUY,
+                min(95, conf),
                 f"RSI turning up from {rsi_p:.1f}→{rsi:.1f} near BB lower "
-                f"(close={close:.4f}, bb_lower={bl:.4f})", self.name)
+                f"(close={close:.4f}, bb_lower={bl:.4f})",
+                self.name,
+            )
 
         if rsi_turning_down and near_upper:
             rsi_score = max(0, (rsi_p - hi) * 2)
             bb_score = int((close - bl) / bb_range * 30) if bu >= close else 30
             conf = 50 + rsi_score + bb_score
-            return SignalResult(Direction.SELL, min(95, conf),
+            return SignalResult(
+                Direction.SELL,
+                min(95, conf),
                 f"RSI turning down from {rsi_p:.1f}→{rsi:.1f} near BB upper "
-                f"(close={close:.4f}, bb_upper={bu:.4f})", self.name)
+                f"(close={close:.4f}, bb_upper={bu:.4f})",
+                self.name,
+            )
 
-        return SignalResult.hold(self.name,
-            f"RSI={rsi:.1f} | No reversal pattern at BB bands")
+        return SignalResult.hold(
+            self.name, f"RSI={rsi:.1f} | No reversal pattern at BB bands"
+        )
 
 
 class MACDMomentum(StrategyBase):
@@ -364,6 +436,7 @@ class MACDMomentum(StrategyBase):
     - Added MACD line trend confirmation
     - Confidence scales with histogram change velocity
     """
+
     name = "MACD Momentum"
     strategy_id = "macd_momentum"
 
@@ -379,8 +452,9 @@ class MACDMomentum(StrategyBase):
         # Minimum histogram magnitude to filter noise
         min_magnitude = self.params.get("min_histogram_magnitude", 0)
         if min_magnitude > 0 and abs(h) < min_magnitude and abs(hp) < min_magnitude:
-            return SignalResult.hold(self.name,
-                f"Histogram magnitude {abs(h):.6f} below threshold — noise")
+            return SignalResult.hold(
+                self.name, f"Histogram magnitude {abs(h):.6f} below threshold — noise"
+            )
 
         # Velocity of histogram change
         velocity = abs(h - hp)
@@ -426,6 +500,7 @@ class VWAPPullback(StrategyBase):
     - Added EMA alignment check with configurable fast EMA
     - Confidence scales with distance from VWAP
     """
+
     name = "VWAP Pullback"
     strategy_id = "vwap_pullback"
 
@@ -451,16 +526,24 @@ class VWAPPullback(StrategyBase):
         # BUY: price crosses above VWAP with EMA above VWAP
         if close_now > vwap_now and close_prev <= vwap_now and ema_val > vwap_now:
             conf = 55 + min(25, int(vwap_dist_pct * 10))
-            return SignalResult(Direction.BUY, min(85, conf),
+            return SignalResult(
+                Direction.BUY,
+                min(85, conf),
                 f"Price crossed above VWAP ({vwap_now:.4f}), "
-                f"EMA confirms (dist={vwap_dist_pct:.2f}%)", self.name)
+                f"EMA confirms (dist={vwap_dist_pct:.2f}%)",
+                self.name,
+            )
 
         # SELL: price crosses below VWAP with EMA below VWAP
         if close_now < vwap_now and close_prev >= vwap_now and ema_val < vwap_now:
             conf = 55 + min(25, int(vwap_dist_pct * 10))
-            return SignalResult(Direction.SELL, min(85, conf),
+            return SignalResult(
+                Direction.SELL,
+                min(85, conf),
                 f"Price crossed below VWAP ({vwap_now:.4f}), "
-                f"EMA confirms (dist={vwap_dist_pct:.2f}%)", self.name)
+                f"EMA confirms (dist={vwap_dist_pct:.2f}%)",
+                self.name,
+            )
 
         return SignalResult.hold(self.name, "No VWAP crossover")
 
@@ -472,6 +555,7 @@ class MultiLayer(StrategyBase):
     which triggered SELL in almost any scenario. This is completely rewritten
     with proper threshold separation.
     """
+
     name = "Multi-Layer (RSI+EMA+ATR)"
     strategy_id = "multi_layer"
 
@@ -501,7 +585,7 @@ class MultiLayer(StrategyBase):
         atr_ok = atr is not None and atr > 0
 
         # FIXED: Proper threshold separation for BUY and SELL
-        rsi_buy_max = self.params.get("rsi_buy_max", 60)   # BUY when RSI below this
+        rsi_buy_max = self.params.get("rsi_buy_max", 60)  # BUY when RSI below this
         rsi_sell_min = self.params.get("rsi_sell_min", 40)  # SELL when RSI above this
         # Gap between 40-60 = neutral zone where no signal fires
         # This prevents the v1 problem of rsi > 35 triggering SELL
@@ -518,10 +602,14 @@ class MultiLayer(StrategyBase):
             if atr_ok:
                 layers_passed += 1
             conf = int(layers_passed / (total_layers + 1) * 100)
-            return SignalResult(Direction.BUY, min(85, max(40, conf)),
+            return SignalResult(
+                Direction.BUY,
+                min(85, max(40, conf)),
                 f"Multi-layer BUY: RSI={rsi:.1f}<{rsi_buy_max}, "
                 f"EMA {'bullish' if ema_bull else 'bearish'}, "
-                f"ATR={'ok' if atr_ok else 'n/a'}", self.name)
+                f"ATR={'ok' if atr_ok else 'n/a'}",
+                self.name,
+            )
 
         # SELL: RSI not oversold + EMA bearish + ATR valid
         if rsi > rsi_sell_min and not ema_bull:
@@ -531,13 +619,18 @@ class MultiLayer(StrategyBase):
             if atr_ok:
                 layers_passed += 1
             conf = int(layers_passed / (total_layers + 1) * 100)
-            return SignalResult(Direction.SELL, min(85, max(40, conf)),
+            return SignalResult(
+                Direction.SELL,
+                min(85, max(40, conf)),
                 f"Multi-layer SELL: RSI={rsi:.1f}>{rsi_sell_min}, "
                 f"EMA {'bearish' if not ema_bull else 'bullish'}, "
-                f"ATR={'ok' if atr_ok else 'n/a'}", self.name)
+                f"ATR={'ok' if atr_ok else 'n/a'}",
+                self.name,
+            )
 
-        return SignalResult.hold(self.name,
-            f"RSI={rsi:.1f} in neutral zone or EMA not aligned")
+        return SignalResult.hold(
+            self.name, f"RSI={rsi:.1f} in neutral zone or EMA not aligned"
+        )
 
 
 class SuperTrendMomentum(StrategyBase):
@@ -547,6 +640,7 @@ class SuperTrendMomentum(StrategyBase):
     - Added ATR magnitude check (filters signals in low-volatility periods)
     - Confidence scales with distance from SuperTrend line
     """
+
     name = "SuperTrend Momentum"
     strategy_id = "supertrend_momentum"
 
@@ -575,12 +669,20 @@ class SuperTrendMomentum(StrategyBase):
         dist_score = min(25, int(dist_pct * 5))
 
         if dc == 1 and dp == -1:
-            return SignalResult(Direction.BUY, 60 + dist_score,
-                f"SuperTrend flipped bullish (dist={dist_pct:.2f}%)", self.name)
+            return SignalResult(
+                Direction.BUY,
+                60 + dist_score,
+                f"SuperTrend flipped bullish (dist={dist_pct:.2f}%)",
+                self.name,
+            )
 
         if dc == -1 and dp == 1:
-            return SignalResult(Direction.SELL, 60 + dist_score,
-                f"SuperTrend flipped bearish (dist={dist_pct:.2f}%)", self.name)
+            return SignalResult(
+                Direction.SELL,
+                60 + dist_score,
+                f"SuperTrend flipped bearish (dist={dist_pct:.2f}%)",
+                self.name,
+            )
 
         return SignalResult.hold(self.name, f"SuperTrend direction={dc}")
 
@@ -593,6 +695,7 @@ class IchimokuCloudBreak(StrategyBase):
     - Added Chikou Span confirmation when available
     - Confidence scales with price distance above/below cloud
     """
+
     name = "Ichimoku Cloud Break"
     strategy_id = "ichimoku_cloud"
 
@@ -629,20 +732,30 @@ class IchimokuCloudBreak(StrategyBase):
         # BUY: Tenkan > Kijun + Price above cloud
         if t > k and price > cloud_top:
             conf = 55 + cloud_score + dist_score
-            return SignalResult(Direction.BUY, min(90, conf),
+            return SignalResult(
+                Direction.BUY,
+                min(90, conf),
                 f"Ichimoku bullish: T>K, price above cloud "
-                f"(cloud_thickness={cloud_thickness:.2f}%)", self.name)
+                f"(cloud_thickness={cloud_thickness:.2f}%)",
+                self.name,
+            )
 
         # SELL: Tenkan < Kijun + Price below cloud
         if t < k and price < cloud_bottom:
             conf = 55 + cloud_score + dist_score
-            return SignalResult(Direction.SELL, min(90, conf),
+            return SignalResult(
+                Direction.SELL,
+                min(90, conf),
                 f"Ichimoku bearish: T<K, price below cloud "
-                f"(cloud_thickness={cloud_thickness:.2f}%)", self.name)
+                f"(cloud_thickness={cloud_thickness:.2f}%)",
+                self.name,
+            )
 
-        return SignalResult.hold(self.name,
+        return SignalResult.hold(
+            self.name,
             f"Inside cloud or TK not aligned (price={price:.4f}, "
-            f"cloud=[{cloud_bottom:.4f}, {cloud_top:.4f}])")
+            f"cloud=[{cloud_bottom:.4f}, {cloud_top:.4f}])",
+        )
 
 
 class DonchianBreakout(StrategyBase):
@@ -653,6 +766,7 @@ class DonchianBreakout(StrategyBase):
     - Added lookback confirmation (price should be moving, not just touching)
     - Confidence scales with breakout magnitude
     """
+
     name = "Donchian Breakout"
     strategy_id = "donchian_breakout"
 
@@ -682,19 +796,29 @@ class DonchianBreakout(StrategyBase):
 
         if close_now >= du and close_prev < dup:
             if buy_breakout < min_breakout:
-                return SignalResult.hold(self.name,
-                    f"Breakout too small ({buy_breakout:.1f}% of range)")
+                return SignalResult.hold(
+                    self.name, f"Breakout too small ({buy_breakout:.1f}% of range)"
+                )
             conf = 55 + min(30, int(buy_breakout * 2))
-            return SignalResult(Direction.BUY, min(90, conf),
-                f"Donchian upper breakout ({buy_breakout:.1f}% of range)", self.name)
+            return SignalResult(
+                Direction.BUY,
+                min(90, conf),
+                f"Donchian upper breakout ({buy_breakout:.1f}% of range)",
+                self.name,
+            )
 
         if close_now <= dl and close_prev > dlp:
             if sell_breakout < min_breakout:
-                return SignalResult.hold(self.name,
-                    f"Breakout too small ({sell_breakout:.1f}% of range)")
+                return SignalResult.hold(
+                    self.name, f"Breakout too small ({sell_breakout:.1f}% of range)"
+                )
             conf = 55 + min(30, int(sell_breakout * 2))
-            return SignalResult(Direction.SELL, min(90, conf),
-                f"Donchian lower breakout ({sell_breakout:.1f}% of range)", self.name)
+            return SignalResult(
+                Direction.SELL,
+                min(90, conf),
+                f"Donchian lower breakout ({sell_breakout:.1f}% of range)",
+                self.name,
+            )
 
         return SignalResult.hold(self.name, "No Donchian breakout")
 
@@ -707,6 +831,7 @@ class ADXTrend(StrategyBase):
     - Added DI separation check (wider DI gap = stronger trend)
     - Confidence scales with ADX value and DI separation
     """
+
     name = "ADX Trend Strength"
     strategy_id = "adx_trend"
 
@@ -724,8 +849,9 @@ class ADXTrend(StrategyBase):
 
         threshold = self.params.get("threshold", 25)
         if adx <= threshold:
-            return SignalResult.hold(self.name,
-                f"ADX={adx:.1f} below threshold {threshold} — no trend")
+            return SignalResult.hold(
+                self.name, f"ADX={adx:.1f} below threshold {threshold} — no trend"
+            )
 
         # ADX rising = trend strengthening (new check)
         adx_rising = adx_prev is not None and adx > adx_prev
@@ -739,16 +865,24 @@ class ADXTrend(StrategyBase):
         if dip > dim:
             conf = 50 + sep_score + adx_score + rising_bonus
             trend_note = "strengthening" if adx_rising else "stable"
-            return SignalResult(Direction.BUY, min(90, conf),
+            return SignalResult(
+                Direction.BUY,
+                min(90, conf),
                 f"ADX={adx:.1f} ({trend_note}), DI+={dip:.1f} > DI-={dim:.1f} "
-                f"(sep={di_sep:.1f})", self.name)
+                f"(sep={di_sep:.1f})",
+                self.name,
+            )
 
         if dim > dip:
             conf = 50 + sep_score + adx_score + rising_bonus
             trend_note = "strengthening" if adx_rising else "stable"
-            return SignalResult(Direction.SELL, min(90, conf),
+            return SignalResult(
+                Direction.SELL,
+                min(90, conf),
                 f"ADX={adx:.1f} ({trend_note}), DI-={dim:.1f} > DI+={dip:.1f} "
-                f"(sep={di_sep:.1f})", self.name)
+                f"(sep={di_sep:.1f})",
+                self.name,
+            )
 
         return SignalResult.hold(self.name, "DI+ and DI- crossover unclear")
 
@@ -762,11 +896,18 @@ class CustomStrategy(StrategyBase):
     - Confidence calculated from condition weights
     - Cleaner condition evaluation
     """
+
     name = "Custom"
     strategy_id = "custom"
 
-    def __init__(self, name: str, buy_conds: List[Dict], sell_conds: List[Dict],
-                 logic: str = "all", weights: Optional[Dict] = None):
+    def __init__(
+        self,
+        name: str,
+        buy_conds: List[Dict],
+        sell_conds: List[Dict],
+        logic: str = "all",
+        weights: Optional[Dict] = None,
+    ):
         """
         Args:
             name: Strategy display name.
@@ -775,12 +916,14 @@ class CustomStrategy(StrategyBase):
             logic: "all" (AND) or "any" (OR) for condition combination.
             weights: Optional dict mapping condition index to weight (0-100).
         """
-        super().__init__({
-            "buy": buy_conds,
-            "sell": sell_conds,
-            "logic": logic,
-            "weights": weights or {},
-        })
+        super().__init__(
+            {
+                "buy": buy_conds,
+                "sell": sell_conds,
+                "logic": logic,
+                "weights": weights or {},
+            }
+        )
         self.name = name or "Custom"
 
     def _generate(self, df: pd.DataFrame) -> SignalResult:
@@ -788,19 +931,22 @@ class CustomStrategy(StrategyBase):
         weights = self.params.get("weights", {})
 
         buy_result = self._eval_conditions(
-            df, self.params.get("buy", []), logic, weights, "buy")
+            df, self.params.get("buy", []), logic, weights, "buy"
+        )
         if buy_result:
             return buy_result
 
         sell_result = self._eval_conditions(
-            df, self.params.get("sell", []), logic, weights, "sell")
+            df, self.params.get("sell", []), logic, weights, "sell"
+        )
         if sell_result:
             return sell_result
 
         return SignalResult.hold(self.name, "No custom conditions met")
 
-    def _eval_conditions(self, df: pd.DataFrame, conds: List[Dict],
-                         logic: str, weights: Dict, side: str) -> Optional[SignalResult]:
+    def _eval_conditions(
+        self, df: pd.DataFrame, conds: List[Dict], logic: str, weights: Dict, side: str
+    ) -> Optional[SignalResult]:
         if not conds:
             return None
 
@@ -817,9 +963,12 @@ class CustomStrategy(StrategyBase):
             total_weight = sum(w for met, w in results if met)
             conf = min(90, max(40, int(total_weight)))
             dir = Direction.BUY if side == "buy" else Direction.SELL
-            return SignalResult(dir, conf,
+            return SignalResult(
+                dir,
+                conf,
                 f"Custom {side.upper()}: {met_count}/{len(results)} conditions met (OR)",
-                self.name)
+                self.name,
+            )
         else:  # "all"
             all_met = all(met for met, _ in results)
             if not all_met:
@@ -827,9 +976,12 @@ class CustomStrategy(StrategyBase):
             total_weight = sum(w for _, w in results)
             conf = min(90, max(40, int(total_weight)))
             dir = Direction.BUY if side == "buy" else Direction.SELL
-            return SignalResult(dir, conf,
+            return SignalResult(
+                dir,
+                conf,
                 f"Custom {side.upper()}: {len(results)}/{len(results)} conditions met (AND)",
-                self.name)
+                self.name,
+            )
 
     @staticmethod
     def _eval_single(df: pd.DataFrame, cond: Dict) -> bool:
@@ -864,6 +1016,349 @@ class CustomStrategy(StrategyBase):
         return op_func(cur, val)
 
 
+# ─── Multi-Timeframe Confluence ──────────────────────────────────────────────
+
+
+class MultiTimeframeConfluence(StrategyBase):
+    """Multi-Timeframe Confluence — Aggregates sub-signals from multiple TFs.
+
+    Runs multiple base strategies on the same DataFrame and combines their
+    signals. Requires at least 2 out of N sub-strategies to agree on direction
+    before producing a signal.
+
+    Params:
+        sub_strategies: List of strategy configs (each with "id" and "params").
+        min_agreement: Minimum fraction of sub-strategies that must agree (0.0-1.0, default 0.67).
+        weights: Optional dict mapping strategy_id → weight (default equal weights).
+    """
+
+    name = "Multi-TF Confluence"
+    strategy_id = "multi_tf_confluence"
+
+    def __init__(self, params: Optional[Dict] = None):
+        super().__init__(params)
+        self._sub_strategies: List[StrategyBase] = []
+        self._build_subs()
+
+    def _build_subs(self) -> None:
+        """Instantiate sub-strategies from params."""
+        sub_cfgs = self.params.get("sub_strategies", [])
+        for cfg in sub_cfgs:
+            try:
+                self._sub_strategies.append(build_strategy(cfg))
+            except Exception as e:
+                log.warning("Failed to build sub-strategy %s: %s", cfg.get("id"), e)
+
+    def _generate(self, df: pd.DataFrame) -> SignalResult:
+        if not self._sub_strategies:
+            return SignalResult.hold(self.name, "No sub-strategies configured")
+
+        weights = self.params.get("weights", {})
+        min_agreement = self.params.get("min_agreement", 0.67)
+
+        buy_weight = 0.0
+        sell_weight = 0.0
+        total_weight = 0.0
+        reasons = []
+
+        for sub in self._sub_strategies:
+            try:
+                result = sub._generate(df)
+                w = weights.get(sub.strategy_id, 1.0)
+                total_weight += w
+                if result.direction == Direction.BUY:
+                    buy_weight += w
+                    reasons.append(f"{sub.name}:BUY({result.confidence})")
+                elif result.direction == Direction.SELL:
+                    sell_weight += w
+                    reasons.append(f"{sub.name}:SELL({result.confidence})")
+                else:
+                    reasons.append(f"{sub.name}:HOLD")
+            except Exception as e:
+                log.debug("Sub-strategy %s failed: %s", sub.name, e)
+                reasons.append(f"{sub.name}:ERR")
+
+        if total_weight == 0:
+            return SignalResult.hold(self.name, "All sub-strategies failed")
+
+        buy_pct = buy_weight / total_weight
+        sell_pct = sell_weight / total_weight
+        agree_str = ", ".join(reasons)
+
+        if buy_pct >= min_agreement:
+            conf = int(50 + buy_pct * 40)
+            return SignalResult(
+                Direction.BUY,
+                min(90, conf),
+                f"Confluence BUY ({buy_pct:.0%} agree): {agree_str}",
+                self.name,
+            )
+
+        if sell_pct >= min_agreement:
+            conf = int(50 + sell_pct * 40)
+            return SignalResult(
+                Direction.SELL,
+                min(90, conf),
+                f"Confluence SELL ({sell_pct:.0%} agree): {agree_str}",
+                self.name,
+            )
+
+        return SignalResult.hold(
+            self.name,
+            f"No confluence (buy={buy_pct:.0%}, sell={sell_pct:.0%}): {agree_str}",
+        )
+
+
+# ─── Adaptive Strategy Wrapper ──────────────────────────────────────────────
+
+
+class AdaptiveStrategyWrapper(StrategyBase):
+    """Adaptive Strategy Wrapper — Adjusts parameters based on volatility regime.
+
+    Wraps any base strategy and dynamically modifies its parameters before
+    each call based on current ATR/volatility. Higher volatility → wider
+    stops, lower confidence thresholds. Lower volatility → tighter params.
+
+    Params:
+        base_strategy: Strategy config dict with "id" and "params".
+        atr_col: ATR column name (default "atr").
+        vol_lookback: Periods to compute volatility percentile (default 50).
+        high_vol_threshold: ATR percentile above which is "high vol" (default 75).
+        low_vol_threshold: ATR percentile below which is "low vol" (default 25).
+    """
+
+    name = "Adaptive Wrapper"
+    strategy_id = "adaptive_wrapper"
+
+    def __init__(self, params: Optional[Dict] = None):
+        super().__init__(params)
+        self._base: Optional[StrategyBase] = None
+        self._build_base()
+
+    def _build_base(self) -> None:
+        base_cfg = self.params.get("base_strategy", {})
+        if base_cfg:
+            try:
+                self._base = build_strategy(base_cfg)
+                self.name = f"Adaptive({self._base.name})"
+            except Exception as e:
+                log.warning("Failed to build base strategy: %s", e)
+
+    def _get_volatility_regime(self, df: pd.DataFrame) -> str:
+        """Classify current volatility regime as 'high', 'normal', or 'low'."""
+        atr_col = self.params.get("atr_col", "atr")
+        if atr_col not in df.columns:
+            return "normal"
+
+        atr_now = _safe_val(df[atr_col], -1)
+        if atr_now is None:
+            return "normal"
+
+        lookback = self.params.get("vol_lookback", 50)
+        atr_series = df[atr_col].iloc[-lookback:]
+        atr_series = atr_series.dropna()
+        if len(atr_series) < 10:
+            return "normal"
+
+        rank = (atr_series < atr_now).sum() / len(atr_series)
+
+        high_thresh = self.params.get("high_vol_threshold", 0.75)
+        low_thresh = self.params.get("low_vol_threshold", 0.25)
+
+        if rank >= high_thresh:
+            return "high"
+        if rank <= low_thresh:
+            return "low"
+        return "normal"
+
+    def _adapt_params(self, base_params: Dict, regime: str) -> Dict:
+        """Return modified params based on volatility regime."""
+        adapted = dict(base_params)
+        if regime == "high":
+            adapted["min_confidence"] = base_params.get("min_confidence", 40) - 10
+            adapted["volume_multiplier"] = (
+                base_params.get("volume_multiplier", 1.0) * 0.8
+            )
+        elif regime == "low":
+            adapted["min_confidence"] = base_params.get("min_confidence", 40) + 10
+            adapted["volume_multiplier"] = (
+                base_params.get("volume_multiplier", 1.0) * 1.2
+            )
+        return adapted
+
+    def _generate(self, df: pd.DataFrame) -> SignalResult:
+        if self._base is None:
+            return SignalResult.hold(self.name, "No base strategy configured")
+
+        regime = self._get_volatility_regime(df)
+        adapted_params = self._adapt_params(self._base.params, regime)
+
+        original_params = self._base.params
+        self._base.params = adapted_params
+        try:
+            result = self._base._generate(df)
+        finally:
+            self._base.params = original_params
+
+        if result.direction != Direction.HOLD:
+            result.reason += f" [vol_regime={regime}]"
+        return result
+
+
+# ─── Signal Quality Scorer ───────────────────────────────────────────────────
+
+
+class SignalQualityScorer:
+    """Utility that rates signal quality across multiple dimensions.
+
+    Computes a composite quality score based on:
+    - Volume alignment (is volume confirming?)
+    - Trend strength (higher-TF alignment)
+    - Indicator consistency (how many indicators agree)
+    - Volatility regime (is current vol favorable?)
+    """
+
+    def __init__(self, params: Optional[Dict] = None):
+        self.params = params or {}
+
+    def score(
+        self,
+        df: pd.DataFrame,
+        signal: SignalResult,
+        higher_tf_trend: Optional[str] = None,
+    ) -> SignalQuality:
+        """Compute quality metrics for a given signal.
+
+        Args:
+            df: OHLCV + indicator DataFrame.
+            signal: The signal to evaluate.
+            higher_tf_trend: Higher-TF direction string.
+
+        Returns:
+            SignalQuality with all metrics filled.
+        """
+        vol_align = self._volume_alignment(df, signal)
+        trend_str = self._trend_strength(signal, higher_tf_trend)
+        ind_cons = self._indicator_consistency(df, signal)
+        vol_reg = self._volatility_regime(df)
+
+        w = self.params.get(
+            "weights",
+            {
+                "volume": 0.25,
+                "trend": 0.30,
+                "consistency": 0.30,
+                "volatility": 0.15,
+            },
+        )
+        raw = (
+            vol_align * w.get("volume", 0.25)
+            + trend_str * w.get("trend", 0.30)
+            + ind_cons * w.get("consistency", 0.30)
+            + vol_reg * w.get("volatility", 0.15)
+        )
+        overall = int(min(100, raw * 100))
+
+        return SignalQuality(
+            volume_alignment=vol_align,
+            trend_strength=trend_str,
+            indicator_consistency=ind_cons,
+            volatility_regime=vol_reg,
+            overall_score=overall,
+        )
+
+    def _volume_alignment(self, df: pd.DataFrame, signal: SignalResult) -> float:
+        """0.0-1.0: How well does volume support the signal direction?"""
+        if "volume" not in df.columns:
+            return 0.5  # Unknown
+        vol_now = _safe_val(df["volume"], -1)
+        if vol_now is None:
+            return 0.5
+        avg_vol = df["volume"].iloc[-20:].mean()
+        if pd.isna(avg_vol) or avg_vol == 0:
+            return 0.5
+        ratio = vol_now / avg_vol
+        return min(1.0, max(0.0, (ratio - 0.3) / 1.7))
+
+    def _trend_strength(
+        self, signal: SignalResult, higher_tf_trend: Optional[str]
+    ) -> float:
+        """0.0-1.0: How well does higher-TF trend align?"""
+        if higher_tf_trend is None:
+            return 0.5
+        if higher_tf_trend == signal.direction.value:
+            return 1.0
+        if higher_tf_trend == "HOLD":
+            return 0.5
+        return 0.0
+
+    def _indicator_consistency(self, df: pd.DataFrame, signal: SignalResult) -> float:
+        """0.0-1.0: How many technical indicators agree with the direction?"""
+        if signal.direction == Direction.HOLD:
+            return 0.0
+
+        agrees = 0
+        total = 0
+
+        if "rsi" in df.columns:
+            rsi = _safe_val(df["rsi"], -1)
+            if rsi is not None:
+                total += 1
+                if signal.direction == Direction.BUY and rsi < 60:
+                    agrees += 1
+                elif signal.direction == Direction.SELL and rsi > 40:
+                    agrees += 1
+
+        if "ema_9" in df.columns and "ema_21" in df.columns:
+            ema_f = _safe_val(df["ema_9"], -1)
+            ema_s = _safe_val(df["ema_21"], -1)
+            if ema_f is not None and ema_s is not None:
+                total += 1
+                if signal.direction == Direction.BUY and ema_f > ema_s:
+                    agrees += 1
+                elif signal.direction == Direction.SELL and ema_f < ema_s:
+                    agrees += 1
+
+        if "macd_hist" in df.columns:
+            hist = _safe_val(df["macd_hist"], -1)
+            if hist is not None:
+                total += 1
+                if signal.direction == Direction.BUY and hist > 0:
+                    agrees += 1
+                elif signal.direction == Direction.SELL and hist < 0:
+                    agrees += 1
+
+        if "adx" in df.columns and "di_plus" in df.columns and "di_minus" in df.columns:
+            adx = _safe_val(df["adx"], -1)
+            dip = _safe_val(df["di_plus"], -1)
+            dim = _safe_val(df["di_minus"], -1)
+            if adx is not None and dip is not None and dim is not None:
+                total += 1
+                if adx > 25:
+                    if signal.direction == Direction.BUY and dip > dim:
+                        agrees += 1
+                    elif signal.direction == Direction.SELL and dim > dip:
+                        agrees += 1
+
+        if total == 0:
+            return 0.5
+        return agrees / total
+
+    def _volatility_regime(self, df: pd.DataFrame) -> float:
+        """0.0-1.0: Current volatility context (0=low, 0.5=normal, 1.0=high)."""
+        if "atr" not in df.columns:
+            return 0.5
+        atr_now = _safe_val(df["atr"], -1)
+        if atr_now is None:
+            return 0.5
+        lookback = self.params.get("vol_lookback", 50)
+        atr_series = df["atr"].iloc[-lookback:].dropna()
+        if len(atr_series) < 10:
+            return 0.5
+        rank = (atr_series < atr_now).sum() / len(atr_series)
+        return rank
+
+
 # ─── Strategy Registry ──────────────────────────────────────────────────────
 
 STRATEGY_MAP: Dict[str, type] = {
@@ -876,6 +1371,8 @@ STRATEGY_MAP: Dict[str, type] = {
     "ichimoku_cloud": IchimokuCloudBreak,
     "donchian_breakout": DonchianBreakout,
     "adx_trend": ADXTrend,
+    "multi_tf_confluence": MultiTimeframeConfluence,
+    "adaptive_wrapper": AdaptiveStrategyWrapper,
 }
 
 
@@ -911,9 +1408,13 @@ def get_all_strategies() -> List[Dict[str, str]]:
     """Return metadata for all built-in strategies (for UI listing)."""
     strategies = []
     for sid, cls in STRATEGY_MAP.items():
-        strategies.append({
-            "id": sid,
-            "name": cls.name,
-            "description": cls.__doc__.split("\n")[0] if cls.__doc__ else "",
-        })
+        strategies.append(
+            {
+                "id": sid,
+                "name": cls.name,
+                "description": cls.__doc__.split("\n")[0].strip()
+                if cls.__doc__
+                else "",
+            }
+        )
     return strategies

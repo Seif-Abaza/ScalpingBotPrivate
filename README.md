@@ -10,7 +10,7 @@ pytest tests/ -v        # Run 143 unit tests
 ```
 
 ## Features
-- Binance & Bybit (Spot + Futures)
+- Bybit (Spot + Futures)
 - 60+ Technical Indicators
 - 9 Built-in Strategies + Custom Builder
 - ATR-based SL/TP, Trailing Stops, Daily Loss Limits

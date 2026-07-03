@@ -11,7 +11,7 @@ scalpx_project/
 ├── scalpx/                # Core package
 │   ├── models.py          # 7 ORM models: Trade, Position, Strategy, RiskConfig, DailyPnl, BotState, CoinAllocation
 │   ├── database.py        # SQLAlchemy 2.0 DeclarativeBase, SessionLocal, init_db()
-│   ├── exchange.py        # ExchangeManager — ccxt wrapper for Binance/Bybit (spot+futures)
+│   ├── exchange.py        # ExchangeManager — ccxt wrapper for Bybit (spot+futures)
 │   ├── indicators.py      # IndicatorEngine.compute() — 60+ indicators via pandas_ta (static method)
 │   ├── strategies.py      # 9 built-in strategies + CustomStrategy builder; StrategyBase ABC with signal(df)->"BUY"|"SELL"|"HOLD"
 │   ├── risk.py            # RiskManager — position sizing, SL/TP, trailing stops, drawdown limits
@@ -26,7 +26,7 @@ scalpx_project/
 
 - **Backend**: Python 3.12+, Flask, Flask-SocketIO
 - **Database**: SQLite (default `sqlite:///scalpx.db`), SQLAlchemy 2.0, Alembic
-- **Exchange**: ccxt (Binance, Bybit)
+- **Exchange**: ccxt (Bybit)
 - **Indicators**: pandas_ta
 - **Data**: pandas, numpy
 - **Frontend**: Vue.js (single dashboard.html)
