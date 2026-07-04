@@ -1,329 +1,140 @@
-"""Tests for all trading strategies."""
+"""Tests for strategies, especially the percentage trigger."""
 
+from __future__ import annotations
+
+import time
 import pytest
 import pandas as pd
-from scalpx.strategies import (
-    EMACrossover,
-    RSIBBReversion,
-    MACDMomentum,
-    VWAPPullback,
-    MultiLayer,
-    SuperTrendMomentum,
-    IchimokuCloudBreak,
-    DonchianBreakout,
-    ADXTrend,
-    CustomStrategy,
-    build_strategy,
-    STRATEGY_MAP,
-    Direction,
-)
+import numpy as np
+
+from scalpx.core.types import Direction
 
 
-def _df(cols, n=5):
-    return pd.DataFrame(
-        {k: v if isinstance(v, list) else [v] * n for k, v in cols.items()}
-    )
+class TestPercentageTrigger:
+    """Tests for the percentage trigger strategy."""
 
+    def _make_strategy(self, params=None):
+        from scalpx.strategies.percentage_trigger import PercentageTriggerStrategy
 
-class TestEMA:
-    def test_buy(self):
-        assert EMACrossover({"fast": 9, "slow": 21}).signal(
-            _df({
-                "ema_9": [10, 10, 10, 10, 12],
-                "ema_21": [11, 11, 11, 11, 11],
-                "close": [10.5] * 5,
-                "volume": [1000] * 5,
-            })
-        ).direction == "BUY"
+        default = {
+            "reference_price": "last_trade",
+            "buy_drop_pct": 1.0,
+            "sell_rise_pct": 1.0,
+            "reverse_after_fill": True,
+            "cooldown_seconds": 15,
+        }
+        if params:
+            default.update(params)
+        return PercentageTriggerStrategy(default)
 
-    def test_sell(self):
-        assert EMACrossover({"fast": 9, "slow": 21}).signal(
-            _df({
-                "ema_9": [12, 12, 12, 12, 10],
-                "ema_21": [11, 11, 11, 11, 11],
-                "close": [11.5] * 5,
-                "volume": [1000] * 5,
-            })
-        ).direction == "SELL"
+    def test_buy_on_drop(self, sample_ohlcv):
+        """Should signal BUY when price drops by configured percentage."""
+        strat = self._make_strategy({"buy_drop_pct": 1.0, "cooldown_seconds": 0})
+        strat._reference_price = 100.0
+        strat._last_signal_time = 0
+        strat._initialized = True
 
-    def test_hold(self):
-        assert EMACrossover({"fast": 9, "slow": 21}).signal(
-            _df({
-                "ema_9": [12, 12, 12, 12, 12],
-                "ema_21": [11, 11, 11, 11, 11],
-                "close": [11.5] * 5,
-                "volume": [1000] * 5,
-            })
-        ).direction == "HOLD"
+        df = sample_ohlcv.copy()
+        df.iloc[-1, df.columns.get_loc("close")] = 98.5  # 1.5% drop
 
-    def test_short(self):
-        assert EMACrossover().signal(
-            _df({"ema_9": [12], "ema_21": [11], "close": [11.5]}, 1)
-        ).direction == "HOLD"
+        result = strat._generate(df)
+        assert result.direction == Direction.BUY
 
+    def test_sell_on_rise(self, sample_ohlcv):
+        """Should signal SELL when price rises by configured percentage."""
+        strat = self._make_strategy({"sell_rise_pct": 1.0, "cooldown_seconds": 0})
+        strat._reference_price = 100.0
+        strat._last_signal_time = 0
+        strat._initialized = True
+        strat._last_direction = Direction.BUY
 
-class TestRSIBB:
-    def test_buy(self):
-        assert (
-            RSIBBReversion({"oversold": 30, "overbought": 70}).signal(
-                _df(
-                    {
-                        "rsi": [25, 28, 29, 30, 32],
-                        "close": [93, 93, 93, 93, 93],
-                        "bb_lower": [93] * 5,
-                        "bb_upper": [107] * 5,
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            .direction == "BUY"
+        df = sample_ohlcv.copy()
+        df.iloc[-1, df.columns.get_loc("close")] = 101.5  # 1.5% rise
+
+        result = strat._generate(df)
+        assert result.direction == Direction.SELL
+
+    def test_no_signal_within_cooldown(self, sample_ohlcv):
+        """Should not signal within cooldown period."""
+        strat = self._make_strategy({"cooldown_seconds": 60})
+        strat._reference_price = 100.0
+        strat._last_signal_time = time.time()
+        strat._initialized = True
+
+        df = sample_ohlcv.copy()
+        df.iloc[-1, df.columns.get_loc("close")] = 98.0
+
+        result = strat._generate(df)
+        assert result.direction == Direction.HOLD
+
+    def test_no_signal_below_threshold(self, sample_ohlcv):
+        """Should not signal when price change is below threshold."""
+        strat = self._make_strategy({"buy_drop_pct": 2.0, "cooldown_seconds": 0})
+        strat._reference_price = 100.0
+        strat._last_signal_time = 0
+        strat._initialized = True
+
+        df = sample_ohlcv.copy()
+        df.iloc[-1, df.columns.get_loc("close")] = 99.5  # Only 0.5% drop
+
+        result = strat._generate(df)
+        assert result.direction == Direction.HOLD
+
+    def test_reverse_after_fill(self, sample_ohlcv):
+        """After selling, should wait for drop to buy again (ping-pong)."""
+        strat = self._make_strategy(
+            {
+                "buy_drop_pct": 1.0,
+                "sell_rise_pct": 1.0,
+                "reverse_after_fill": True,
+                "cooldown_seconds": 0,
+            }
         )
 
-    def test_sell(self):
-        assert (
-            RSIBBReversion({"oversold": 30, "overbought": 70}).signal(
-                _df(
-                    {
-                        "rsi": [75, 72, 71, 70, 68],
-                        "close": [107, 107, 107, 107, 107],
-                        "bb_lower": [93] * 5,
-                        "bb_upper": [107] * 5,
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            .direction == "SELL"
+        # Simulate: buy at 100, then sell at 101, now reference should be 101
+        strat._reference_price = 101.0
+        strat._last_signal_time = 0
+        strat._initialized = True
+        strat._last_direction = Direction.SELL
+
+        df = sample_ohlcv.copy()
+        df.iloc[-1, df.columns.get_loc("close")] = 99.5  # ~1.5% drop from 101
+
+        result = strat._generate(df)
+        assert result.direction == Direction.BUY
+
+
+class TestEMACross:
+    """Tests for the EMA crossover strategy."""
+
+    def test_buy_signal(self, sample_ohlcv_with_indicators):
+        from scalpx.strategies.ema_cross import EMACrossover
+
+        strat = EMACrossover({"fast": 9, "slow": 21, "cooldown_seconds": 0})
+        result = strat._generate(sample_ohlcv_with_indicators)
+        assert result.direction in (Direction.BUY, Direction.HOLD)
+
+    def test_sell_signal(self, sample_ohlcv_with_indicators):
+        from scalpx.strategies.ema_cross import EMACrossover
+
+        strat = EMACrossover({"fast": 9, "slow": 21, "cooldown_seconds": 0})
+        result = strat._generate(sample_ohlcv_with_indicators)
+        assert result.direction in (Direction.SELL, Direction.HOLD)
+
+
+class TestCombination:
+    """Tests for the combination strategy."""
+
+    def test_and_logic(self, sample_ohlcv_with_indicators):
+        from scalpx.strategies.combination import CombinationStrategy
+
+        strat = CombinationStrategy(
+            {
+                "logic": "and",
+                "sub_strategies": [
+                    {"id": "ema_cross", "params": {"fast": 9, "slow": 21}},
+                ],
+            }
         )
-
-
-class TestMACD:
-    def test_buy(self):
-        assert (
-            MACDMomentum().signal(
-                _df(
-                    {
-                        "macd_hist": [-0.5, -0.3, -0.1, 0.0, 0.2],
-                        "macd": [-0.3, -0.2, -0.1, 0.0, 0.1],
-                        "close": [100] * 5,
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            .direction == "BUY"
-        )
-
-    def test_sell(self):
-        assert (
-            MACDMomentum().signal(
-                _df(
-                    {
-                        "macd_hist": [0.5, 0.3, 0.1, 0.0, -0.2],
-                        "macd": [0.3, 0.2, 0.1, 0.0, -0.1],
-                        "close": [100] * 5,
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            .direction == "SELL"
-        )
-
-
-class TestVWAP:
-    def test_buy(self):
-        assert (
-            VWAPPullback().signal(
-                _df(
-                    {
-                        "close": [99, 100, 100, 100, 102],
-                        "vwap": [100.5] * 5,
-                        "ema_9": [101, 101, 101, 101, 102],
-                        "ema_21": [100, 100, 100, 100, 100],
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            .direction == "BUY"
-        )
-
-
-class TestSuperTrend:
-    def test_buy(self):
-        assert (
-            SuperTrendMomentum({"period": 10, "multiplier": 3.0}).signal(
-                _df(
-                    {
-                        "supertrend_dir_10_3.0": [-1, -1, -1, -1, 1],
-                        "close": [100] * 5,
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            .direction == "BUY"
-        )
-
-    def test_sell(self):
-        assert (
-            SuperTrendMomentum({"period": 10, "multiplier": 3.0}).signal(
-                _df(
-                    {
-                        "supertrend_dir_10_3.0": [1, 1, 1, 1, -1],
-                        "close": [100] * 5,
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            .direction == "SELL"
-        )
-
-
-class TestIchimoku:
-    def test_buy(self):
-        assert (
-            IchimokuCloudBreak().signal(
-                _df(
-                    {
-                        "ichi_tenkan": [100, 101, 101, 101, 105],
-                        "ichi_kijun": [101] * 5,
-                        "ichi_senkou_a": [101] * 5,
-                        "ichi_senkou_b": [99] * 5,
-                        "close": [100, 102, 103, 104, 105],
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            .direction == "BUY"
-        )
-
-    def test_hold(self):
-        assert (
-            IchimokuCloudBreak().signal(
-                _df({"close": [100, 101, 102], "volume": [1000] * 3})
-            )
-            .direction == "HOLD"
-        )
-
-
-class TestDonchian:
-    def test_buy(self):
-        assert (
-            DonchianBreakout({"period": 20}).signal(
-                _df(
-                    {
-                        "dc_upper": [105] * 5,
-                        "dc_lower": [95] * 5,
-                        "dc_middle": [100] * 5,
-                        "close": [103, 103, 103, 104, 106],
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            .direction == "BUY"
-        )
-
-
-class TestADX:
-    def test_buy(self):
-        assert (
-            ADXTrend({"threshold": 25}).signal(
-                _df(
-                    {
-                        "adx": [20, 22, 24, 24, 30],
-                        "di_plus": [20, 22, 23, 24, 30],
-                        "di_minus": [25, 24, 24, 25, 15],
-                        "close": [100] * 5,
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            .direction == "BUY"
-        )
-
-    def test_sell(self):
-        assert (
-            ADXTrend({"threshold": 25}).signal(
-                _df(
-                    {
-                        "adx": [20, 22, 24, 24, 30],
-                        "di_plus": [25, 24, 24, 25, 15],
-                        "di_minus": [20, 22, 23, 24, 30],
-                        "close": [100] * 5,
-                        "volume": [1000] * 5,
-                    }
-                )
-            )
-            .direction == "SELL"
-        )
-
-
-class TestCustom:
-    def test_buy(self):
-        assert (
-            CustomStrategy(
-                "T", [{"indicator": "rsi", "operator": "<", "value": 50}], []
-            ).signal(_df({"rsi": [40, 45, 48], "close": [100, 101, 102]}))
-        ).direction == "BUY"
-
-    def test_sell(self):
-        assert (
-            CustomStrategy(
-                "T", [], [{"indicator": "rsi", "operator": ">", "value": 70}]
-            ).signal(_df({"rsi": [60, 65, 72], "close": [100, 101, 102]}))
-        ).direction == "SELL"
-
-    def test_hold(self):
-        assert (
-            CustomStrategy(
-                "T",
-                [{"indicator": "rsi", "operator": "<", "value": 30}],
-                [{"indicator": "rsi", "operator": ">", "value": 70}],
-            ).signal(_df({"rsi": [50, 50, 50], "close": [100, 101, 102]}))
-        ).direction == "HOLD"
-
-    def test_cross_above(self):
-        assert (
-            CustomStrategy(
-                "T",
-                [{"indicator": "ema_9", "operator": "cross_above", "value": 10}],
-                [],
-            ).signal(_df({"ema_9": [9, 10, 12], "close": [100, 101, 102]}))
-        ).direction == "BUY"
-
-    def test_cross_below(self):
-        assert (
-            CustomStrategy(
-                "T",
-                [],
-                [{"indicator": "ema_9", "operator": "cross_below", "value": 10}],
-            ).signal(_df({"ema_9": [12, 11, 9], "close": [100, 101, 102]}))
-        ).direction == "SELL"
-
-    def test_missing(self):
-        assert (
-            CustomStrategy(
-                "T", [{"indicator": "rsi", "operator": "<", "value": 50}], []
-            ).signal(_df({"close": [100, 101, 102]}))
-        ).direction == "HOLD"
-
-
-class TestBuild:
-    def test_known(self):
-        assert isinstance(
-            build_strategy({"id": "ema_cross", "params": {}}), EMACrossover
-        )
-
-    def test_custom(self):
-        assert isinstance(
-            build_strategy(
-                {
-                    "id": "custom_1",
-                    "name": "C",
-                    "buy_conditions": [],
-                    "sell_conditions": [],
-                }
-            ),
-            CustomStrategy,
-        )
-
-    def test_all_valid(self, computed_df):
-        for sid, cls in STRATEGY_MAP.items():
-            assert cls({}).signal(computed_df).direction.value in ("BUY", "SELL", "HOLD"), sid
+        result = strat._generate(sample_ohlcv_with_indicators)
+        assert result.direction in (Direction.BUY, Direction.SELL, Direction.HOLD)

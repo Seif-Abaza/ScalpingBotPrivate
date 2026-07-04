@@ -1,0 +1,243 @@
+# SCALPX Framework — Default Configuration
+# Environment variable overrides: ${VAR_NAME} or ${VAR_NAME:default_value}
+
+exchange:
+  id: bybit
+  api_key: EW4tbOqQslXmFEzESJ
+  api_secret: mxSCHnS6dkGsPTzZUDYFZrLFEA46j8nzjhAJ
+  sandbox: true
+  trading_mode: futures # spot | futures
+  rate_limit: true
+
+trading:
+  symbols: [BTC/USDT, ETH/USDT, SOL/USDT, MATIC/USDT, ALGO/USDT]
+  timeframe: 5m
+  max_symbols: 5
+  poll_interval_seconds: 5
+
+strategies:
+  - id: ema_cross
+    enabled: true
+    params:
+      fast: 9
+      slow: 21
+      min_spread_pct: 0.05
+      volume_multiplier: 1.0
+      min_confidence: 40
+
+  - id: rsi_reversion
+    enabled: false
+    params:
+      oversold: 30
+      overbought: 70
+      bb_proximity_pct: 0.8
+
+  - id: macd_momentum
+    enabled: false
+    params:
+      min_histogram_magnitude: 0
+
+  - id: vwap_pullback
+    enabled: false
+    params:
+      ema_col: ema_9
+
+  - id: supertrend_momentum
+    enabled: false
+    params:
+      period: 10
+      multiplier: 3.0
+
+  - id: bollinger
+    enabled: false
+    params:
+      period: 20
+      std_dev: 2.0
+
+  - id: grid
+    enabled: false
+    params:
+      grid_levels: 5
+      grid_spacing_pct: 0.5
+      order_size_pct: 2.0
+
+  - id: dca
+    enabled: false
+    params:
+      base_order_size: 10.0
+      safety_order_size: 20.0
+      max_safety_orders: 3
+      price_deviation_pct: 1.0
+      multiplier: 1.5
+
+  - id: breakout
+    enabled: false
+    params:
+      lookback: 20
+      confirmation_candles: 2
+      volume_multiplier: 1.5
+
+  - id: mean_reversion
+    enabled: false
+    params:
+      z_threshold: 2.0
+      lookback: 50
+
+  - id: scalping
+    enabled: false
+    params:
+      rsi_period: 7
+      ema_fast: 5
+      ema_slow: 13
+      min_confidence: 50
+
+  - id: volume_spike
+    enabled: false
+    params:
+      spike_multiplier: 2.5
+      lookback: 20
+
+  - id: atr_breakout
+    enabled: false
+    params:
+      atr_period: 14
+      atr_multiplier: 1.5
+      confirmation_candles: 1
+
+  - id: percentage_trigger
+    enabled: false
+    params:
+      reference_price: last_trade # last_trade | mid_price
+      buy_drop_pct: 1.0
+      sell_rise_pct: 1.0
+      reverse_after_fill: true # ping-pong mode
+      cooldown_seconds: 60
+      mode: long # long | short | hedge
+
+  - id: combination
+    enabled: false
+    params:
+      logic: and # and | or
+      sub_strategies:
+        - id: ema_cross
+          params: { fast: 9, slow: 21 }
+        - id: rsi_reversion
+          params: { oversold: 30, overbought: 70 }
+
+risk:
+  investment_amount: 100.0
+  max_risk_per_trade_pct: 1.0
+  daily_loss_limit_pct: 3.0
+  max_drawdown_pct: 10.0
+  max_open_positions: 5
+  max_leverage: 10
+  daily_profit_target_pct: 2.0
+  risk_reward_ratio: 2.0
+  sl_atr_multiplier: 1.5
+  use_trailing_stop: true
+  trailing_stop_pct: 0.3
+  trailing_stop_activation_pct: 0.5
+  breakeven_activation_pct: 0.3
+  max_position_timeout_hours: 24
+  cooldown_after_loss_seconds: 300
+  max_slippage_pct: 0.5
+  max_spread_pct: 0.3
+  volatility_filter:
+    enabled: false
+    min_atr_pct: 0.1
+    max_atr_pct: 5.0
+  circuit_breaker:
+    enabled: true
+    consecutive_losses: 5
+    pause_minutes: 30
+  kill_switch:
+    enabled: false
+    daily_loss_pct: 5.0
+
+position:
+  partial_tp:
+    enabled: true
+    levels:
+      - pct: 25 # Close 25% at 1x ATR
+        target_atr: 1.0
+      - pct: 25 # Close 25% at 2x ATR
+        target_atr: 2.0
+      - pct: 50 # Close remaining at 3x ATR
+        target_atr: 3.0
+  dynamic_sl:
+    enabled: true
+    method: atr # atr | trailing
+  scaling:
+    enabled: false
+    max_scale_ins: 2
+    scale_in_pct: 50 # % of original size per scale-in
+
+orders:
+  retry:
+    max_attempts: 3
+    backoff_base_seconds: 1.0
+    backoff_multiplier: 2.0
+  default_type: market # market | limit
+  post_only: false
+  time_in_force: GTC # GTC | IOC | FOK
+
+notifications:
+  telegram:
+    enabled: false
+    bot_token: ${TELEGRAM_BOT_TOKEN:}
+    chat_id: ${TELEGRAM_CHAT_ID:}
+  discord:
+    enabled: false
+    webhook_url: ${DISCORD_WEBHOOK_URL:}
+  email:
+    enabled: false
+    smtp_host: ${SMTP_HOST:}
+    smtp_port: 587
+    smtp_user: ${SMTP_USER:}
+    smtp_password: ${SMTP_PASSWORD:}
+    from_addr: ${EMAIL_FROM:}
+    to_addr: ${EMAIL_TO:}
+  webhook:
+    enabled: false
+    url: ${WEBHOOK_URL:}
+    secret: ${WEBHOOK_SECRET:}
+
+database:
+  url: ${DATABASE_URL:sqlite:///scalpx.db}
+  echo: false
+
+logging:
+  level: INFO
+  console: true
+  files:
+    enabled: true
+    directory: logs
+    max_size_mb: 50
+    backup_count: 5
+  separate_files:
+    orders: logs/orders.log
+    errors: logs/errors.log
+    strategy: logs/strategy.log
+    exchange: logs/exchange.log
+    performance: logs/performance.log
+
+dashboard:
+  enabled: true
+  host: 0.0.0.0
+  port: 5000
+  secret: ${FLASK_SECRET:change-me}
+
+backtest:
+  default_timeframe: 1m
+  default_limit: 1000
+  timeout_seconds: 30
+  fees_pct: 0.1
+  slippage_pct: 0.05
+
+data_feed:
+  orderbook:
+    enabled: false
+    depth: 20
+  websocket:
+    enabled: false
+    reconnect_seconds: 5

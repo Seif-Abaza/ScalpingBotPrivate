@@ -1,106 +1,90 @@
-"""Shared fixtures for SCALPX test suite."""
+"""Shared test fixtures."""
 
+from __future__ import annotations
+
+import time
 import pytest
-import numpy as np
 import pandas as pd
+import numpy as np
 from unittest.mock import MagicMock
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from hypothesis import settings, HealthCheck
-from scalpx.database import Base
-from scalpx.models import Trade, Position
 
-# ---------------------------------------------------------------------------
-# Hypothesis project-wide profile
-# ---------------------------------------------------------------------------
-settings.register_profile(
-    "ci",
-    max_examples=100,
-    suppress_health_check=[HealthCheck.too_slow],
-)
-settings.load_profile("ci")
+from scalpx.core.events import EventBus
+from scalpx.core.types import Direction, SignalResult
+
+
+@pytest.fixture
+def event_bus():
+    """Fresh EventBus instance."""
+    return EventBus()
 
 
 @pytest.fixture
 def sample_ohlcv():
+    """Generate sample OHLCV DataFrame with 200 candles."""
     np.random.seed(42)
     n = 200
-    close = 100 + np.cumsum(np.random.randn(n) * 0.3)
-    high = close + np.abs(np.random.randn(n) * 0.2)
-    low = close - np.abs(np.random.randn(n) * 0.2)
-    return pd.DataFrame(
+    base_price = 50000.0
+    prices = base_price + np.cumsum(np.random.randn(n) * 100)
+    df = pd.DataFrame(
         {
-            "timestamp": pd.date_range("2025-01-01", periods=n, freq="1min"),
-            "open": close + np.random.randn(n) * 0.1,
-            "high": high,
-            "low": low,
-            "close": close,
-            "volume": np.abs(np.random.randn(n)) * 1000 + 500,
+            "timestamp": pd.date_range("2024-01-01", periods=n, freq="1min"),
+            "open": prices,
+            "high": prices + np.abs(np.random.randn(n) * 50),
+            "low": prices - np.abs(np.random.randn(n) * 50),
+            "close": prices + np.random.randn(n) * 30,
+            "volume": np.random.uniform(100, 10000, n),
         }
     )
+    return df
 
 
 @pytest.fixture
-def computed_df(sample_ohlcv):
-    from scalpx.indicators import IndicatorEngine
+def sample_ohlcv_with_indicators(sample_ohlcv):
+    """Sample OHLCV with indicators computed."""
+    from scalpx.indicators.engine import IndicatorEngine
 
-    return IndicatorEngine.compute(sample_ohlcv.copy())
-
-
-@pytest.fixture
-def db_session():
-    engine = create_engine("sqlite:///:memory:", echo=False)
-    Base.metadata.create_all(bind=engine)
-    Session = sessionmaker(bind=engine)
-    s = Session()
-    yield s
-    s.close()
-    Base.metadata.drop_all(bind=engine)
+    return IndicatorEngine().compute(sample_ohlcv)
 
 
 @pytest.fixture
-def sample_trade(db_session):
-    t = Trade(
-        exchange="bybit",
-        symbol="BTC/USDT",
-        side="buy",
-        entry_price=50000,
-        size=0.01,
-        stop_loss=49500,
-        take_profit=51000,
-        strategy="ema_cross",
-        trading_mode="spot",
-        status="open",
-    )
-    db_session.add(t)
-    db_session.commit()
-    db_session.refresh(t)
-    return t
-
-
-@pytest.fixture
-def sample_position(db_session, sample_trade):
-    p = Position(
-        trade_id=sample_trade.id,
-        exchange="bybit",
-        symbol="BTC/USDT",
-        side="buy",
-        entry_price=50000,
-        size=0.01,
-        stop_loss=49500,
-        take_profit=51000,
-        strategy="ema_cross",
-    )
-    db_session.add(p)
-    db_session.commit()
-    db_session.refresh(p)
-    return p
+def mock_exchange():
+    """Mock exchange adapter."""
+    exchange = MagicMock()
+    exchange.connect.return_value = None
+    exchange.fetch_balance.return_value = {"free": 10000.0, "used": 0.0, "total": 10000.0}
+    exchange.fetch_ticker.return_value = {
+        "symbol": "BTC/USDT",
+        "last": 50000.0,
+        "bid": 49999.0,
+        "ask": 50001.0,
+        "volume": 1000.0,
+    }
+    exchange.create_order.return_value = {
+        "id": "test_order_123",
+        "symbol": "BTC/USDT",
+        "side": "buy",
+        "type": "market",
+        "price": 50000.0,
+        "average": 50000.0,
+        "amount": 0.001,
+        "filled": 0.001,
+        "remaining": 0.0,
+        "cost": 50.0,
+        "fee": {"cost": 0.05, "currency": "USDT"},
+        "status": "closed",
+    }
+    exchange.fetch_ohlcv.return_value = [
+        [1704067200000, 50000, 50100, 49900, 50050, 100],
+        [1704067260000, 50050, 50150, 49950, 50100, 120],
+    ]
+    return exchange
 
 
 @pytest.fixture
 def risk_config():
+    """Standard risk configuration for tests."""
     return {
-        "investment_amount": 10000.0,
+        "investment_amount": 100.0,
         "max_risk_per_trade": 1.0,
         "daily_loss_limit": 3.0,
         "max_drawdown": 10.0,
@@ -113,97 +97,17 @@ def risk_config():
 
 
 @pytest.fixture
-def mock_exchange(mocker):
-    m = mocker.MagicMock()
-    m.fetch_balance.return_value = {"free": 10000, "used": 0, "total": 10000}
-    m.fetch_ticker.return_value = {"last": 50000, "bid": 49999, "ask": 50001}
-    m.fetch_tickers.return_value = {
-        "BTC/USDT": {
-            "last": 50000,
-            "bid": 49999,
-            "ask": 50001,
-            "quoteVolume": 10000000,
-            "percentage": 2.5,
-        },
-        "ETH/USDT": {
-            "last": 3000,
-            "bid": 2999,
-            "ask": 3001,
-            "quoteVolume": 5000000,
-            "percentage": 1.8,
-        },
-        "SOL/USDT": {
-            "last": 150,
-            "bid": 149.9,
-            "ask": 150.1,
-            "quoteVolume": 3000000,
-            "percentage": 4.2,
+def percentage_trigger_config():
+    """Percentage trigger strategy config."""
+    return {
+        "name": "percentage_trigger",
+        "id": "percentage_trigger",
+        "enabled": True,
+        "params": {
+            "reference_price": "last_trade",
+            "buy_drop_percent": 1.0,
+            "sell_rise_percent": 1.0,
+            "reverse_after_fill": True,
+            "cooldown_seconds": 15,
         },
     }
-    m.market_buy.return_value = {"id": "order_123"}
-    m.market_sell.return_value = {"id": "order_456"}
-    m.exchange = mocker.MagicMock()
-    m.exchange.amount_to_precision.return_value = "0.01"
-    m.exchange.market.return_value = {"precision": {"amount": 8}}
-    return m
-
-
-# ---------------------------------------------------------------------------
-# BacktestEngine fixture
-# BacktestEngine may not exist yet; skip gracefully if the module is absent.
-# ---------------------------------------------------------------------------
-try:
-    from scalpx.backtest import BacktestEngine as _BacktestEngine  # noqa: F401
-
-    _BACKTEST_AVAILABLE = True
-except ImportError:
-    _BACKTEST_AVAILABLE = False
-
-
-@pytest.fixture
-def backtest_engine(risk_config):
-    """Return a BacktestEngine with a mock ExchangeManager and real sub-components.
-
-    Skips automatically when scalpx.backtest has not been implemented yet.
-    """
-    if not _BACKTEST_AVAILABLE:
-        pytest.skip("scalpx.backtest not available yet")
-
-    from scalpx.backtest import BacktestEngine
-    from scalpx.indicators import IndicatorEngine
-    from scalpx.risk import RiskManager
-
-    mock_em = MagicMock()
-    real_ind = IndicatorEngine()
-    real_rm = RiskManager(risk_config)
-    return BacktestEngine(mock_em, real_ind, real_rm)
-
-
-# ---------------------------------------------------------------------------
-# Flask test client fixture
-# Wraps the Flask `app` from run.py; skips if run.py cannot be imported.
-# ---------------------------------------------------------------------------
-try:
-    from run import app as _flask_app  # noqa: F401
-
-    _FLASK_AVAILABLE = True
-except ImportError:
-    _FLASK_AVAILABLE = False
-
-
-@pytest.fixture
-def flask_test_client():
-    """Return a Flask test client with TESTING mode and CSRF disabled.
-
-    Skips automatically when run.py cannot be imported (e.g. missing deps).
-    """
-    if not _FLASK_AVAILABLE:
-        pytest.skip("Flask app from run.py not available")
-
-    from run import app as flask_app
-
-    flask_app.config["TESTING"] = True
-    flask_app.config["WTF_CSRF_ENABLED"] = False
-
-    with flask_app.test_client() as client:
-        yield client
