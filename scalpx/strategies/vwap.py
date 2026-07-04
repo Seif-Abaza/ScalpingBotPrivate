@@ -1,42 +1,51 @@
-"""VWAP Pullback Strategy."""
+"""VWAP strategy."""
 
 from __future__ import annotations
+
+from typing import Optional
+
 import pandas as pd
-from scalpx.strategies.base import StrategyBase, safe_val
-from scalpx.core.types import Direction, SignalResult
+
+from scalpx.strategies.base import BaseStrategy
+from scalpx.indicators.trend import VWAPIndicator
+from scalpx.core.types import OrderSide, OrderType, Signal
 
 
-class VWAPPullback(StrategyBase):
-    """VWAP crossover with EMA confirmation."""
+class VWAPStrategy(BaseStrategy):
+    name = "vwap"
+    description = "Buy below VWAP, sell above VWAP."
 
-    name = "VWAP Pullback"
-    strategy_id = "vwap_pullback"
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
 
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        if "vwap" not in df.columns:
-            return SignalResult.hold(self.name, "Missing 'vwap' column")
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        result = VWAPIndicator().calculate(df)
+        close = df["close"].iloc[-1]
+        vwap = result["vwap"].iloc[-1]
+        prev_close = df["close"].iloc[-2]
+        prev_vwap = result["vwap"].iloc[-2]
 
-        close_now = safe_val(df["close"], -1)
-        close_prev = safe_val(df["close"], -2)
-        vwap_now = safe_val(df["vwap"], -1)
-        if any(v is None for v in [close_now, close_prev, vwap_now]):
-            return SignalResult.hold(self.name, "NaN in close/VWAP values")
+        if close > vwap and prev_close <= prev_vwap:
+            return Signal(
+                symbol=symbol, side=OrderSide.BUY, strength=1.0,
+                strategy=self.name, reason="Price crossed above VWAP",
+                reason_code="VWAP_CROSS_UP", price=close,
+                order_type=OrderType.MARKET,
+            )
+        return None
 
-        ema_col = self.params.get("ema_col", "ema_9")
-        ema_val = safe_val(df[ema_col], -1) if ema_col in df.columns else vwap_now
-        if ema_val is None:
-            ema_val = vwap_now
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        result = VWAPIndicator().calculate(df)
+        close = df["close"].iloc[-1]
+        vwap = result["vwap"].iloc[-1]
+        prev_close = df["close"].iloc[-2]
+        prev_vwap = result["vwap"].iloc[-2]
 
-        vwap_dist_pct = abs(close_now - vwap_now) / vwap_now * 100 if vwap_now else 0
-
-        if close_now > vwap_now and close_prev <= vwap_now and ema_val > vwap_now:
-            conf = 55 + min(25, int(vwap_dist_pct * 10))
-            return SignalResult(Direction.BUY, min(85, conf),
-                f"Price crossed above VWAP ({vwap_now:.4f}), EMA confirms", self.name)
-
-        if close_now < vwap_now and close_prev >= vwap_now and ema_val < vwap_now:
-            conf = 55 + min(25, int(vwap_dist_pct * 10))
-            return SignalResult(Direction.SELL, min(85, conf),
-                f"Price crossed below VWAP ({vwap_now:.4f}), EMA confirms", self.name)
-
-        return SignalResult.hold(self.name, "No VWAP crossover")
+        if close < vwap and prev_close >= prev_vwap:
+            return Signal(
+                symbol=symbol, side=OrderSide.SELL, strength=1.0,
+                strategy=self.name, reason="Price crossed below VWAP",
+                reason_code="VWAP_CROSS_DOWN", price=close,
+                order_type=OrderType.MARKET,
+            )
+        return None

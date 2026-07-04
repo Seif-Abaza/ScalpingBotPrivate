@@ -1,78 +1,71 @@
-"""Grid Trading Strategy."""
+"""Grid trading strategy."""
 
 from __future__ import annotations
+
+import logging
+from typing import Any, Optional
+
 import pandas as pd
-from scalpx.strategies.base import StrategyBase, safe_val
-from scalpx.core.types import Direction, SignalResult
+
+from scalpx.strategies.base import BaseStrategy
+from scalpx.indicators.volatility import ATR
+from scalpx.core.types import OrderSide, OrderType, Signal, OrderRequest, TimeInForce
+
+logger = logging.getLogger("scalpx.strategy.grid")
 
 
-class GridStrategy(StrategyBase):
-    """Grid trading — places buy/sell orders at configurable price levels.
+class GridStrategy(BaseStrategy):
+    name = "grid"
+    description = "Place a grid of buy/sell limit orders around the current price."
 
-    Buys when price drops to a grid level, sells when price rises to next level.
-    Supports configurable grid spacing, number of levels, and order sizing.
-    """
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.grid_count = self.params.get("grid_count", 10)
+        self.spacing_pct = self.params.get("grid_spacing_percent", 0.5)
+        self._active_grids: dict[str, list[str]] = {}
 
-    name = "Grid Trading"
-    strategy_id = "grid"
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        """Grid strategy doesn't use standard signals — it manages grid orders."""
+        return None
 
-    def __init__(self, params=None):
-        super().__init__(params)
-        self._grid_levels: list[float] = []
-        self._filled_levels: set[int] = set()
-        self._reference_price: float | None = None
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        return None
 
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        close = safe_val(df["close"], -1)
-        if close is None:
-            return SignalResult.hold(self.name, "No close price")
+    async def on_tick(self, symbol: str) -> None:
+        """Manage grid orders."""
+        if not self.enabled:
+            return
 
-        grid_levels = self.params.get("grid_levels", 5)
-        spacing_pct = self.params.get("grid_spacing_pct", 0.5)
+        if symbol in self._active_grids and self._active_grids[symbol]:
+            return  # Grid already active
 
-        # Initialize grid on first call
-        if self._reference_price is None:
-            self._reference_price = close
-            self._build_grid(close, grid_levels, spacing_pct)
+        try:
+            ticker = await self.exchange.get_ticker(symbol)
+            mid_price = ticker.mid
+            half_grid = self.grid_count // 2
 
-        # Check if price hit a grid level
-        for i, level in enumerate(self._grid_levels):
-            if i in self._filled_levels:
-                continue
-            prev_close = safe_val(df["close"], -2)
-            if prev_close is None:
-                continue
+            for i in range(-half_grid, half_grid + 1):
+                if i == 0:
+                    continue
+                offset = mid_price * (self.spacing_pct / 100) * i
+                price = mid_price + offset
+                side = OrderSide.BUY if i < 0 else OrderSide.SELL
 
-            # Buy signal: price drops to level from above
-            if close <= level and prev_close > level:
-                self._filled_levels.add(i)
-                conf = 60 + min(20, int(abs(close - level) / close * 10000))
-                return SignalResult(Direction.BUY, min(85, conf),
-                    f"Grid buy at level {i} ({level:.4f})", self.name)
+                request = OrderRequest(
+                    symbol=symbol,
+                    side=side,
+                    order_type=OrderType.LIMIT,
+                    amount=1.0,  # Should be calculated from investment config
+                    price=round(price, 2),
+                    time_in_force=TimeInForce.GTC,
+                    strategy=self.name,
+                    reason=f"Grid order level {i}",
+                    reason_code=f"GRID_LEVEL_{i}",
+                )
+                order = await self.exchange.place_order(request)
+                if order:
+                    self._active_grids.setdefault(symbol, []).append(order.id)
+                    logger.info("Grid %s order placed @ %.2f", side.value, price)
 
-            # Sell signal: price rises to level from below
-            if close >= level and prev_close < level and i > grid_levels:
-                self._filled_levels.add(i)
-                conf = 60 + min(20, int(abs(close - level) / close * 10000))
-                return SignalResult(Direction.SELL, min(85, conf),
-                    f"Grid sell at level {i} ({level:.4f})", self.name)
-
-        # Reset grid if too many levels filled
-        if len(self._filled_levels) >= grid_levels * 2 - 1:
-            self._reference_price = close
-            self._filled_levels.clear()
-            self._build_grid(close, grid_levels, spacing_pct)
-
-        return SignalResult.hold(self.name, "No grid level hit")
-
-    def _build_grid(self, reference: float, levels: int, spacing_pct: float) -> None:
-        """Build grid levels around reference price."""
-        self._grid_levels = []
-        spacing = reference * spacing_pct / 100
-        # Buy levels (below reference)
-        for i in range(1, levels + 1):
-            self._grid_levels.append(reference - spacing * i)
-        # Sell levels (above reference)
-        for i in range(1, levels + 1):
-            self._grid_levels.append(reference + spacing * i)
-        self._grid_levels.sort()
+        except Exception as e:
+            logger.error("Grid strategy error for %s: %s", symbol, e)

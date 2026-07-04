@@ -1,58 +1,60 @@
-"""ATR Breakout Strategy."""
+"""ATR Breakout strategy."""
 
 from __future__ import annotations
+
+from typing import Optional
+
 import pandas as pd
-from scalpx.strategies.base import StrategyBase, safe_val
-from scalpx.core.types import Direction, SignalResult
+
+from scalpx.strategies.base import BaseStrategy
+from scalpx.indicators.volatility import ATR
+from scalpx.core.types import OrderSide, OrderType, Signal
 
 
-class ATRBreakoutStrategy(StrategyBase):
-    """ATR-based breakout detection.
+class ATRBreakoutStrategy(BaseStrategy):
+    name = "atr_breakout"
+    description = "Enter when price breaks ATR-based levels."
 
-    Identifies when price moves more than ATR * multiplier from the recent
-    close, indicating a potential breakout with momentum.
-    """
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.atr_period = self.params.get("atr_period", 14)
+        self.multiplier = self.params.get("multiplier", 1.5)
+        self.lookback = self.params.get("lookback", 20)
 
-    name = "ATR Breakout"
-    strategy_id = "atr_breakout"
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        atr_result = ATR(self.atr_period).calculate(df)
+        atr_val = atr_result["atr"].iloc[-1]
 
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        if "atr" not in df.columns:
-            return SignalResult.hold(self.name, "Missing 'atr' column")
+        prev_high = df["high"].iloc[-(self.lookback + 1):-1].max()
+        breakout_level = prev_high + (atr_val * self.multiplier)
 
-        atr_period = self.params.get("atr_period", 14)
-        atr_mult = self.params.get("atr_multiplier", 1.5)
-        confirm = self.params.get("confirmation_candles", 1)
+        if df["close"].iloc[-1] > breakout_level:
+            return Signal(
+                symbol=symbol, side=OrderSide.BUY, strength=1.0,
+                strategy=self.name,
+                reason=f"ATR breakout above {breakout_level:.2f} (ATR={atr_val:.2f})",
+                reason_code="ATR_BREAKOUT_UP",
+                price=df["close"].iloc[-1],
+                stop_loss=df["close"].iloc[-1] - (atr_val * self.multiplier),
+                order_type=OrderType.MARKET,
+            )
+        return None
 
-        atr = safe_val(df["atr"], -1)
-        close = safe_val(df["close"], -1)
-        close_prev = safe_val(df["close"], -(confirm + 1))
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        atr_result = ATR(self.atr_period).calculate(df)
+        atr_val = atr_result["atr"].iloc[-1]
 
-        if any(v is None for v in [atr, close, close_prev]):
-            return SignalResult.hold(self.name, "NaN values")
+        prev_low = df["low"].iloc[-(self.lookback + 1):-1].min()
+        breakdown_level = prev_low - (atr_val * self.multiplier)
 
-        if atr <= 0:
-            return SignalResult.hold(self.name, "Zero ATR")
-
-        move = close - close_prev
-        threshold = atr * atr_mult
-
-        # Volume confirmation
-        from scalpx.strategies.base import check_volume
-        vol_ok = check_volume(df, 1.3)
-
-        if move > threshold:
-            conf = 55 + min(25, int((move / threshold - 1) * 30))
-            if vol_ok:
-                conf += 15
-            return SignalResult(Direction.BUY, min(90, conf),
-                f"ATR breakout up: move={move:.4f} > threshold={threshold:.4f} ({atr_mult}x ATR), vol={'ok' if vol_ok else 'low'}", self.name)
-
-        if move < -threshold:
-            conf = 55 + min(25, int((abs(move) / threshold - 1) * 30))
-            if vol_ok:
-                conf += 15
-            return SignalResult(Direction.SELL, min(90, conf),
-                f"ATR breakout down: move={move:.4f} > threshold={threshold:.4f} ({atr_mult}x ATR), vol={'ok' if vol_ok else 'low'}", self.name)
-
-        return SignalResult.hold(self.name, f"Move {move:.4f} within ATR threshold {threshold:.4f}")
+        if df["close"].iloc[-1] < breakdown_level:
+            return Signal(
+                symbol=symbol, side=OrderSide.SELL, strength=1.0,
+                strategy=self.name,
+                reason=f"ATR breakdown below {breakdown_level:.2f} (ATR={atr_val:.2f})",
+                reason_code="ATR_BREAKOUT_DOWN",
+                price=df["close"].iloc[-1],
+                stop_loss=df["close"].iloc[-1] + (atr_val * self.multiplier),
+                order_type=OrderType.MARKET,
+            )
+        return None

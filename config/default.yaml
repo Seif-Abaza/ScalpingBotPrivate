@@ -1,243 +1,234 @@
-# SCALPX Framework — Default Configuration
-# Environment variable overrides: ${VAR_NAME} or ${VAR_NAME:default_value}
-
+# ── Exchange ──────────────────────────────────────────────
 exchange:
   id: bybit
-  api_key: ${BYBIT_API_KEY:EW4tbOqQslXmFEzESJ}
-  api_secret: ${BYBIT_API_SECRET:mxSCHnS6dkGsPTzZUDYFZrLFEA46j8nzjhAJ}
+  api_key: ${BYBIT_API_KEY}
+  api_secret: ${BYBIT_API_SECRET}
+  testnet: true
   sandbox: true
-  trading_mode: futures # spot | futures
-  rate_limit: true
+  default_type: linear # linear | inverse | spot
+  recv_window: 5000
+  enable_rate_limit: true
 
+# ── Trading ───────────────────────────────────────────────
 trading:
-  symbols: [BTC/USDT]
-  timeframe: 5m
-  max_symbols: 5
-  poll_interval_seconds: 5
+  symbols:
+    - BTCUSDT
+    - ETHUSDT
+  timeframes:
+    - 1m
+    - 5m
+    - 15m
+  leverage: 3
+  margin_mode: isolated # isolated | cross
+  position_mode: one_way # one_way | hedge
+  order_type: limit # market | limit
+  dry_run: true
 
-strategies:
-  - id: ema_cross
+# ── Investment ────────────────────────────────────────────
+investment:
+  mode: fixed # fixed | percentage
+  fixed_amount: 100.0 # USDT per coin (mode=fixed)
+  percentage: 5.0 # % of wallet per coin (mode=percentage)
+  max_investment_per_symbol: 500.0
+
+# ── Strategy ──────────────────────────────────────────────
+strategy:
+  active: percentage_trigger
+  params: {}
+
+  # Available: ema_cross, macd, rsi, bollinger, vwap, supertrend,
+  #            grid, dca, breakout, mean_reversion, scalping,
+  #            volume_spike, atr_breakout, percentage_trigger
+
+  # ── Percentage Trigger ────────────────────────────────
+  percentage_trigger:
     enabled: true
-    params:
-      fast: 9
-      slow: 21
-      min_spread_pct: 0.05
-      volume_multiplier: 1.0
-      min_confidence: 40
+    reference_price: last_trade # last_trade | mid_price | vwap
+    buy_drop_percent: 1.0
+    sell_rise_percent: 1.0
+    reverse_after_fill: true
+    cooldown_seconds: 15
+    side: both # long | short | both
 
-  - id: rsi_reversion
-    enabled: true
-    params:
-      oversold: 30
-      overbought: 70
-      bb_proximity_pct: 0.8
+  # ── EMA Cross ─────────────────────────────────────────
+  ema_cross:
+    fast_period: 9
+    slow_period: 21
+    signal_period: 5
 
-  - id: macd_momentum
-    enabled: true
-    params:
-      min_histogram_magnitude: 0
+  # ── MACD ──────────────────────────────────────────────
+  macd:
+    fast_period: 12
+    slow_period: 26
+    signal_period: 9
 
-  - id: vwap_pullback
-    enabled: false
-    params:
-      ema_col: ema_9
+  # ── RSI ───────────────────────────────────────────────
+  rsi:
+    period: 14
+    oversold: 30
+    overbought: 70
 
-  - id: supertrend_momentum
-    enabled: false
-    params:
-      period: 10
-      multiplier: 3.0
+  # ── Bollinger Bands ───────────────────────────────────
+  bollinger:
+    period: 20
+    std_dev: 2.0
 
-  - id: bollinger
-    enabled: false
-    params:
-      period: 20
-      std_dev: 2.0
+  # ── SuperTrend ────────────────────────────────────────
+  supertrend:
+    atr_period: 10
+    multiplier: 3.0
 
-  - id: grid
-    enabled: false
-    params:
-      grid_levels: 5
-      grid_spacing_pct: 0.5
-      order_size_pct: 2.0
+  # ── Grid ──────────────────────────────────────────────
+  grid:
+    grid_count: 10
+    grid_spacing_percent: 0.5
+    upper_bound: auto
+    lower_bound: auto
 
-  - id: dca
-    enabled: false
-    params:
-      base_order_size: 10.0
-      safety_order_size: 20.0
-      max_safety_orders: 3
-      price_deviation_pct: 1.0
-      multiplier: 1.5
+  # ── DCA ───────────────────────────────────────────────
+  dca:
+    initial_buy_amount: 100
+    dca_amount_multiplier: 1.5
+    max_dca_orders: 5
+    dca_deviation_percent: 1.5
 
-  - id: breakout
-    enabled: false
-    params:
-      lookback: 20
-      confirmation_candles: 2
-      volume_multiplier: 1.5
+  # ── Breakout ──────────────────────────────────────────
+  breakout:
+    lookback_periods: 20
+    volume_multiplier: 1.5
+    confirmation_candles: 2
 
-  - id: mean_reversion
-    enabled: false
-    params:
-      z_threshold: 2.0
-      lookback: 50
+  # ── Mean Reversion ────────────────────────────────────
+  mean_reversion:
+    lookback: 50
+    entry_z_score: 2.0
+    exit_z_score: 0.5
 
-  - id: scalping
-    enabled: false
-    params:
-      rsi_period: 7
-      ema_fast: 5
-      ema_slow: 13
-      min_confidence: 50
+  # ── Scalping ──────────────────────────────────────────
+  scalping:
+    spread_target: 0.1
+    max_hold_seconds: 300
 
-  - id: volume_spike
-    enabled: false
-    params:
-      spike_multiplier: 2.5
-      lookback: 20
+  # ── Volume Spike ──────────────────────────────────────
+  volume_spike:
+    volume_multiplier: 2.0
+    lookback: 20
+    price_change_min: 0.5
 
-  - id: atr_breakout
-    enabled: false
-    params:
-      atr_period: 14
-      atr_multiplier: 1.5
-      confirmation_candles: 1
+  # ── ATR Breakout ──────────────────────────────────────
+  atr_breakout:
+    atr_period: 14
+    multiplier: 1.5
+    lookback: 20
 
-  - id: percentage_trigger
-    enabled: false
-    params:
-      reference_price: last_trade # last_trade | mid_price
-      buy_drop_pct: 1.0
-      sell_rise_pct: 1.0
-      reverse_after_fill: true # ping-pong mode
-      cooldown_seconds: 60
-      mode: long # long | short | hedge
-
-  - id: combination
-    enabled: false
-    params:
-      logic: and # and | or
-      sub_strategies:
-        - id: ema_cross
-          params: { fast: 9, slow: 21 }
-        - id: rsi_reversion
-          params: { oversold: 30, overbought: 70 }
-
+# ── Risk ──────────────────────────────────────────────────
 risk:
-  investment_amount: 100.0
-  max_risk_per_trade_pct: 1.0
-  daily_loss_limit_pct: 3.0
-  max_drawdown_pct: 10.0
-  max_open_positions: 5
+  max_daily_loss_percent: 5.0
+  max_position_size_usdt: 1000.0
   max_leverage: 10
-  daily_profit_target_pct: 2.0
-  risk_reward_ratio: 2.0
-  sl_atr_multiplier: 1.5
-  use_trailing_stop: true
-  trailing_stop_pct: 0.3
-  trailing_stop_activation_pct: 0.5
-  breakeven_activation_pct: 0.3
-  max_position_timeout_hours: 24
-  cooldown_after_loss_seconds: 300
-  max_slippage_pct: 0.5
-  max_spread_pct: 0.3
-  volatility_filter:
-    enabled: false
-    min_atr_pct: 0.1
-    max_atr_pct: 5.0
+  max_open_positions: 5
+  daily_profit_target_percent: 10.0
+  kill_switch_enabled: true
+  position_timeout_minutes: 120
+  cooldown_seconds: 30
+  slippage_tolerance_percent: 0.5
+  max_spread_percent: 0.3
+  volatility_filter_enabled: true
+  volatility_max_atr_percent: 5.0
   circuit_breaker:
     enabled: true
-    consecutive_losses: 5
-    pause_minutes: 30
-  kill_switch:
-    enabled: false
-    daily_loss_pct: 5.0
+    max_consecutive_losses: 5
+    cooldown_minutes: 60
+    max_loss_per_hour_percent: 3.0
 
+# ── Execution ─────────────────────────────────────────────
+execution:
+  algorithm: direct # direct | twap | vwap | iceberg
+  twap:
+    slices: 5
+    interval_seconds: 10
+  iceberg:
+    visible_percent: 20
+  retry:
+    max_retries: 3
+    retry_delay_seconds: 2
+    backoff_multiplier: 2.0
+
+# ── Orders ────────────────────────────────────────────────
+orders:
+  default_type: limit
+  time_in_force: GTC # GTC | IOC | FOK | PO
+  post_only: false
+  reduce_only: false
+  close_on_trigger: false
+
+# ── Position Management ───────────────────────────────────
 position:
   partial_tp:
     enabled: true
     levels:
-      - pct: 10 # Close 25% at 1x ATR
-        target_atr: 1.0
-      - pct: 10 # Close 25% at 2x ATR
-        target_atr: 2.0
-      - pct: 80 # Close remaining at 3x ATR
-        target_atr: 3.0
-  dynamic_sl:
+      - percent: 50 # close 50% at 1% profit
+        profit_percent: 1.0
+      - percent: 30 # close 30% at 2% profit
+        profit_percent: 2.0
+      - percent: 20 # close 20% at 3% profit
+        profit_percent: 3.0
+  trailing_stop:
     enabled: true
-    method: atr # atr | trailing
-  scaling:
+    activation_percent: 1.0
+    callback_percent: 0.5
+  breakeven:
     enabled: true
-    max_scale_ins: 2
-    scale_in_pct: 10 # % of original size per scale-in
+    trigger_percent: 0.5
+    offset_percent: 0.05
 
-orders:
-  retry:
-    max_attempts: 3
-    backoff_base_seconds: 1.0
-    backoff_multiplier: 2.0
-  default_type: market # market | limit
-  post_only: false
-  time_in_force: GTC # GTC | IOC | FOK
+# ── Database ──────────────────────────────────────────────
+database:
+  url: ${DATABASE_URL}
+  echo: false
+  pool_size: 5
+  pool_recycle: 3600
 
+# ── Logging ───────────────────────────────────────────────
+logging:
+  level: ${LOG_LEVEL}
+  dir: logs
+  max_size_mb: 50
+  backup_count: 5
+  files:
+    - orders.log
+    - errors.log
+    - strategy.log
+    - exchange.log
+    - performance.log
+
+# ── Notifications ─────────────────────────────────────────
 notifications:
   telegram:
-    enabled: true
-    bot_token: ${TELEGRAM_BOT_TOKEN:8652584957:AAFzT7FCBjj9D9h9iRPmw9yuQItjMY7JnrY}
-    chat_id: ${TELEGRAM_CHAT_ID:1743894073}
+    enabled: false
+    bot_token: ${TELEGRAM_BOT_TOKEN}
+    chat_id: ${TELEGRAM_CHAT_ID}
+    events: [order_filled, error, daily_report]
   discord:
     enabled: false
-    webhook_url: ${DISCORD_WEBHOOK_URL:}
-  email:
-    enabled: false
-    smtp_host: ${SMTP_HOST:}
-    smtp_port: 587
-    smtp_user: ${SMTP_USER:}
-    smtp_password: ${SMTP_PASSWORD:}
-    from_addr: ${EMAIL_FROM:}
-    to_addr: ${EMAIL_TO:}
+    webhook_url: ${DISCORD_WEBHOOK_URL}
+    events: [order_filled, error]
   webhook:
     enabled: false
-    url: ${WEBHOOK_URL:}
-    secret: ${WEBHOOK_SECRET:}
+    url: ""
+    events: [order_filled]
 
-database:
-  url: ${DATABASE_URL:sqlite:///scalpx.db}
-  echo: true
-
-logging:
-  level: INFO
-  console: true
-  files:
-    enabled: true
-    directory: logs
-    max_size_mb: 50
-    backup_count: 5
-  separate_files:
-    orders: logs/orders.log
-    errors: logs/errors.log
-    strategy: logs/strategy.log
-    exchange: logs/exchange.log
-    performance: logs/performance.log
-
-dashboard:
-  enabled: true
-  host: 0.0.0.0
-  port: 5000
-  backend: textual
-
+# ── Backtest ──────────────────────────────────────────────
 backtest:
-  default_timeframe: 1m
-  default_limit: 1000
-  timeout_seconds: 30
-  fees_pct: 0.1
-  slippage_pct: 0.05
+  start_date: "2024-01-01"
+  end_date: "2024-12-31"
+  initial_capital: 10000.0
+  commission_percent: 0.06
+  slippage_percent: 0.01
 
-data_feed:
-  orderbook:
-    enabled: false
-    depth: 20
-  websocket:
-    enabled: false
-    reconnect_seconds: 5
+# ── Optimization ──────────────────────────────────────────
+optimization:
+  method: grid # grid | bayesian | genetic
+  metric: sharpe_ratio # sharpe_ratio | profit_factor | total_return
+  generations: 50
+  population_size: 30

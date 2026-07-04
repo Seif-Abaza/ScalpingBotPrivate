@@ -1,163 +1,149 @@
-"""Abstract base class for all trading strategies."""
+"""Base strategy interface and strategy loader."""
 
 from __future__ import annotations
 
+import abc
 import logging
-import time
-from abc import ABC, abstractmethod
-from typing import Any, Dict, Optional
+from datetime import datetime, timezone
+from typing import Any, Optional
 
 import pandas as pd
 
-from scalpx.core.types import Direction, SignalResult
+from scalpx.core.events import Event, EventBus, EventType, SignalEvent
+from scalpx.core.types import (
+    OrderSide, OrderType, Signal,
+)
 
-log = logging.getLogger("scalpx.strategies")
-
-
-# ─── Helper Utilities ────────────────────────────────────────────────────────
-
-def safe_val(series: pd.Series, offset: int = -1) -> float | None:
-    """Safely get a value from a series, returning None if NaN or out of bounds."""
-    try:
-        v = series.iloc[offset]
-        return None if pd.isna(v) else float(v)
-    except (IndexError, KeyError):
-        return None
+logger = logging.getLogger("scalpx.strategy")
 
 
-def crossed_above(fast_now: float, fast_prev: float, slow_now: float, slow_prev: float) -> bool:
-    """Detect fast line crossing above slow line."""
-    return fast_now > slow_now and fast_prev <= slow_prev
+class BaseStrategy(abc.ABC):
+    """Abstract base strategy — all strategies must inherit this."""
 
+    name: str = "base"
+    description: str = ""
 
-def crossed_below(fast_now: float, fast_prev: float, slow_now: float, slow_prev: float) -> bool:
-    """Detect fast line crossing below slow line."""
-    return fast_now < slow_now and fast_prev >= slow_prev
-
-
-def check_volume(df: pd.DataFrame, multiplier: float = 1.0) -> bool:
-    """Check if current volume is above average."""
-    if "volume" not in df.columns:
-        return True
-    vol_now = safe_val(df["volume"], -1)
-    if vol_now is None:
-        return True
-    avg_vol = df["volume"].iloc[-20:].mean()
-    if pd.isna(avg_vol) or avg_vol == 0:
-        return True
-    return vol_now >= avg_vol * multiplier
-
-
-def check_higher_tf_trend(higher_tf_trend: str | None, direction: Direction) -> int:
-    """Adjust confidence based on higher timeframe alignment. Returns modifier (-20 to +15)."""
-    if higher_tf_trend is None:
-        return 0
-    if higher_tf_trend == direction.value:
-        return 15
-    if higher_tf_trend == "HOLD":
-        return 0
-    return -20
-
-
-# ─── Cooldown Manager ─────────────────────────────────────────────────────
-
-class SignalCooldown:
-    """Prevents rapid alternating signals on the same strategy/pair."""
-
-    def __init__(self, cooldown_candles: int = 3, min_hold_candles: int = 2):
-        self.cooldown_candles = cooldown_candles
-        self.min_hold_candles = min_hold_candles
-        self._last_signal: Dict[str, Dict] = {}
-
-    def _key(self, strategy_id: str, pair: str) -> str:
-        return f"{strategy_id}:{pair}"
-
-    def check(self, strategy_id: str, pair: str, direction: Direction, current_idx: int) -> bool:
-        if direction == Direction.HOLD:
-            return True
-        key = self._key(strategy_id, pair)
-        if key not in self._last_signal:
-            return True
-        last = self._last_signal[key]
-        candles_since = current_idx - last["idx"]
-        if last["direction"] == direction and candles_since < self.cooldown_candles:
-            return False
-        if last["direction"] != direction and candles_since < self.min_hold_candles:
-            return False
-        return True
-
-    def record(self, strategy_id: str, pair: str, direction: Direction, current_idx: int) -> None:
-        key = self._key(strategy_id, pair)
-        self._last_signal[key] = {"direction": direction, "idx": current_idx}
-
-
-# ─── Base Strategy ──────────────────────────────────────────────────────────
-
-class StrategyBase(ABC):
-    """Base class for all strategies.
-
-    Subclasses must implement `_generate()` which returns a SignalResult.
-    The public `signal()` method handles volume filtering, higher-TF
-    confirmation, cooldown, and logging.
-    """
-
-    name: str = "Base"
-    strategy_id: str = "base"
-
-    def __init__(self, params: Optional[Dict] = None):
-        self.params = params or {}
-
-    def signal(
+    def __init__(
         self,
-        df: pd.DataFrame,
-        pair: str = "UNKNOWN",
-        higher_tf_trend: Optional[str] = None,
-        cooldown: Optional[SignalCooldown] = None,
-        candle_idx: int = 0,
-    ) -> SignalResult:
-        """Generate a signal with all filters applied."""
-        if len(df) < 3:
-            return SignalResult.hold(self.name, "Insufficient data")
+        params: dict[str, Any],
+        event_bus: EventBus,
+        exchange: Any,
+        risk_manager: Any,
+    ) -> None:
+        self.params = params
+        self.event_bus = event_bus
+        self.exchange = exchange
+        self.risk_manager = risk_manager
+        self.enabled = True
+        self._last_signal_time: dict[str, datetime] = {}
+        self._cooldown = params.get("cooldown_seconds", 0)
 
-        # Step 1: Generate raw signal
-        raw = self._generate(df)
-        if raw.direction == Direction.HOLD:
-            log.debug("[%s] %s signal: HOLD - %s", pair, self.name, raw.reason)
-            return raw
+    @abc.abstractmethod
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        """Return a Signal if buy conditions are met, else None."""
+        ...
 
-        # Step 2: Volume confirmation
-        vol_mult = self.params.get("volume_multiplier", 1.0)
-        if vol_mult > 0 and not check_volume(df, vol_mult):
-            raw.confidence = max(0, raw.confidence - 25)
-            raw.reason += " | Low volume warning"
-            if raw.confidence < 30:
-                log.debug("[%s] %s signal: BLOCKED (low volume) - %s", pair, self.name, raw.reason)
-                return SignalResult.hold(self.name, f"Blocked: {raw.reason} (confidence too low)")
+    @abc.abstractmethod
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        """Return a Signal if sell conditions are met, else None."""
+        ...
 
-        # Step 3: Higher timeframe alignment
-        tf_mod = check_higher_tf_trend(higher_tf_trend, raw.direction)
-        raw.confidence = max(0, min(100, raw.confidence + tf_mod))
-        if tf_mod < 0:
-            raw.reason += f" | Against higher TF trend ({higher_tf_trend})"
+    async def on_tick(self, symbol: str) -> None:
+        """Called periodically by the engine. Default: fetch data and evaluate."""
+        if not self.enabled:
+            return
 
-        # Step 4: Cooldown check
-        if cooldown and not cooldown.check(self.strategy_id, pair, raw.direction, candle_idx):
-            log.debug("[%s] %s signal: BLOCKED (cooldown)", pair, self.name)
-            return SignalResult.hold(self.name, "Blocked by cooldown")
+        # Check cooldown
+        if symbol in self._last_signal_time:
+            elapsed = (datetime.now(timezone.utc) - self._last_signal_time[symbol]).total_seconds()
+            if elapsed < self._cooldown:
+                return
 
-        # Step 5: Minimum confidence threshold
-        min_conf = self.params.get("min_confidence", 40)
-        if raw.confidence < min_conf:
-            log.debug("[%s] %s signal: BLOCKED (low confidence %d < %d)", pair, self.name, raw.confidence, min_conf)
-            return SignalResult.hold(self.name, f"Confidence {raw.confidence} below {min_conf}")
+        try:
+            df = await self._get_data(symbol)
+            if df is None or len(df) < 50:
+                return
 
-        # Step 6: Record signal in cooldown
-        if cooldown:
-            cooldown.record(self.strategy_id, pair, raw.direction, candle_idx)
+            # Check signals
+            buy_signal = await self.should_buy(symbol, df)
+            if buy_signal:
+                await self._emit_signal(buy_signal)
+                return
 
-        log.info("[%s] %s signal: %s conf=%d reason=%s", pair, self.name, raw.direction.value, raw.confidence, raw.reason)
-        return raw
+            sell_signal = await self.should_sell(symbol, df)
+            if sell_signal:
+                await self._emit_signal(sell_signal)
 
-    @abstractmethod
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        """Override this in subclasses. Return a SignalResult."""
+        except Exception as e:
+            logger.error("Strategy %s error on %s: %s", self.name, symbol, e, exc_info=True)
+
+    async def on_market_data(self, event: Event) -> None:
+        """Handle incoming market data events."""
+        pass
+
+    async def on_order_filled(self, order: Any) -> None:
+        """Called when an order is filled. Override for custom logic."""
+        pass
+
+    async def _get_data(self, symbol: str, timeframe: str = "1m", limit: int = 200) -> Optional[pd.DataFrame]:
+        """Fetch OHLCV data and return as DataFrame."""
+        try:
+            ohlcv_list = await self.exchange.get_ohlcv(symbol, timeframe, limit)
+            if not ohlcv_list:
+                return None
+            data = {
+                "timestamp": [c.timestamp for c in ohlcv_list],
+                "open": [c.open for c in ohlcv_list],
+                "high": [c.high for c in ohlcv_list],
+                "low": [c.low for c in ohlcv_list],
+                "close": [c.close for c in ohlcv_list],
+                "volume": [c.volume for c in ohlcv_list],
+            }
+            return pd.DataFrame(data)
+        except Exception as e:
+            logger.error("Failed to fetch data for %s: %s", symbol, e)
+            return None
+
+    async def _emit_signal(self, signal: Signal) -> None:
+        """Publish a signal event."""
+        self._last_signal_time[signal.symbol] = datetime.now(timezone.utc)
+        logger.info(
+            "SIGNAL: %s %s %s (strength=%.2f, reason=%s)",
+            self.name, signal.side.value, signal.symbol,
+            signal.strength, signal.reason,
+        )
+        await self.event_bus.publish(SignalEvent(
+            signal=signal,
+            source=f"strategy.{self.name}",
+        ))
+
+    def stop(self) -> None:
+        """Disable the strategy."""
+        self.enabled = False
+        logger.info("Strategy %s stopped", self.name)
+
+    def start(self) -> None:
+        """Enable the strategy."""
+        self.enabled = True
+        logger.info("Strategy %s started", self.name)
+
+
+def load_strategy(
+    name: str,
+    params: dict[str, Any],
+    event_bus: EventBus,
+    exchange: Any,
+    risk_manager: Any,
+) -> BaseStrategy:
+    """Load a strategy by name from the registry."""
+    from scalpx.strategies.registry import register_all_strategies
+    from scalpx.core.registry import registry
+
+    register_all_strategies()
+    strategy_cls = registry.get_strategy(name)
+    return strategy_cls(
+        params=params,
+        event_bus=event_bus,
+        exchange=exchange,
+        risk_manager=risk_manager,
+    )

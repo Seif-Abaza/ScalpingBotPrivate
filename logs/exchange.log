@@ -1,0 +1,14 @@
+2026-07-04 20:19:37,479 | INFO     | scalpx.exchange.bybit | Connected to Bybit TESTNET
+2026-07-04 20:19:37,479 | INFO     | scalpx.exchange.bybit | Bybit exchange initialized (category=linear)
+2026-07-04 20:19:38,028 | INFO     | scalpx.exchange.bybit | Set leverage for BTCUSDT to 3x
+2026-07-04 20:19:38,846 | INFO     | scalpx.exchange.bybit | Set leverage for ETHUSDT to 3x
+2026-07-04 20:27:20,085 | INFO     | scalpx.exchange.bybit | Connected to Bybit TESTNET
+2026-07-04 20:27:20,086 | INFO     | scalpx.exchange.bybit | Bybit exchange initialized (category=linear)
+2026-07-04 20:32:58,902 | ERROR    | scalpx.exchange.bybit | Failed to connect to Bybit: HTTPSConnectionPool(host='api-testnet.bybit.com', port=443): Max retries exceeded with url: /v5/market/time (Caused by NameResolutionError("<urllib3.connection.HTTPSConnection object at 0x777ca281df70>: Failed to resolve 'api-testnet.bybit.com' ([Errno -3] Temporary failure in name resolution)"))
+2026-07-04 20:45:18,822 | INFO     | scalpx.exchange.bybit | Bybit connections closed
+2026-07-04 20:45:28,712 | INFO     | scalpx.exchange.bybit | Bybit connections closed
+2026-07-04 20:46:09,645 | INFO     | scalpx.exchange.bybit | Connected to Bybit TESTNET
+2026-07-04 20:46:09,645 | INFO     | scalpx.exchange.bybit | Bybit exchange initialized (category=linear)
+2026-07-04 20:48:53,656 | INFO     | scalpx.exchange.bybit | Bybit connections closed
+2026-07-04 20:48:58,926 | INFO     | scalpx.exchange.bybit | Connected to Bybit TESTNET
+2026-07-04 20:48:58,926 | INFO     | scalpx.exchange.bybit | Bybit exchange initialized (category=linear)

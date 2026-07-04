@@ -1,68 +1,77 @@
-"""Multi-indicator Scalping Strategy."""
+"""Pure scalping strategy — tight spread capture."""
 
 from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from typing import Optional
+
 import pandas as pd
-from scalpx.strategies.base import StrategyBase, safe_val
-from scalpx.core.types import Direction, SignalResult
+
+from scalpx.strategies.base import BaseStrategy
+from scalpx.indicators.momentum import RSI
+from scalpx.indicators.volatility import BollingerBands
+from scalpx.core.types import OrderSide, OrderType, Signal
+
+logger = logging.getLogger("scalpx.strategy.scalping")
 
 
-class ScalpingStrategy(StrategyBase):
-    """Fast scalping with RSI + EMA + volume confirmation.
+class ScalpingStrategy(BaseStrategy):
+    name = "scalping"
+    description = "Quick scalps on short timeframes using BB + RSI."
 
-    Uses short-period RSI and fast/slow EMA for quick entries.
-    Requires volume confirmation for higher-quality signals.
-    """
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.spread_target = self.params.get("spread_target", 0.1)
+        self.max_hold = self.params.get("max_hold_seconds", 300)
+        self._entries: dict[str, datetime] = {}
 
-    name = "Scalping"
-    strategy_id = "scalping"
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        bb = BollingerBands(20, 2.0).calculate(df)
+        rsi = RSI(14).calculate(df)
 
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        rsi_period = self.params.get("rsi_period", 7)
-        ema_fast = self.params.get("ema_fast", 5)
-        ema_slow = self.params.get("ema_slow", 13)
+        close = df["close"].iloc[-1]
+        bb_lower = bb["bb_lower"].iloc[-1]
+        rsi_val = rsi["rsi"].iloc[-1]
 
-        rsi_col = f"rsi_{rsi_period}" if rsi_period != 14 else "rsi"
-        if rsi_col not in df.columns and "rsi" in df.columns:
-            rsi_col = "rsi"
-        if rsi_col not in df.columns:
-            return SignalResult.hold(self.name, f"Missing RSI column")
+        if close <= bb_lower and rsi_val < 35:
+            self._entries[symbol] = datetime.now(timezone.utc)
+            return Signal(
+                symbol=symbol, side=OrderSide.BUY, strength=1.0,
+                strategy=self.name,
+                reason=f"Scalp buy: BB lower touch, RSI={rsi_val:.1f}",
+                reason_code="SCALP_BUY", price=close,
+                order_type=OrderType.LIMIT,
+                take_profit=close * (1 + self.spread_target / 100),
+            )
+        return None
 
-        fc = f"ema_{ema_fast}"
-        sc = f"ema_{ema_slow}"
-        if fc not in df.columns or sc not in df.columns:
-            return SignalResult.hold(self.name, f"Missing EMA columns {fc}/{sc}")
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        bb = BollingerBands(20, 2.0).calculate(df)
+        rsi = RSI(14).calculate(df)
 
-        rsi = safe_val(df[rsi_col], -1)
-        rsi_prev = safe_val(df[rsi_col], -2)
-        ef = safe_val(df[fc], -1)
-        es = safe_val(df[sc], -1)
-        ef_prev = safe_val(df[fc], -2)
-        es_prev = safe_val(df[sc], -2)
-        close = safe_val(df["close"], -1)
+        close = df["close"].iloc[-1]
+        bb_upper = bb["bb_upper"].iloc[-1]
+        rsi_val = rsi["rsi"].iloc[-1]
 
-        if any(v is None for v in [rsi, rsi_prev, ef, es, ef_prev, es_prev, close]):
-            return SignalResult.hold(self.name, "NaN values")
+        if close >= bb_upper and rsi_val > 65:
+            return Signal(
+                symbol=symbol, side=OrderSide.SELL, strength=1.0,
+                strategy=self.name,
+                reason=f"Scalp sell: BB upper touch, RSI={rsi_val:.1f}",
+                reason_code="SCALP_SELL", price=close,
+                order_type=OrderType.LIMIT,
+            )
 
-        from scalpx.strategies.base import check_volume, crossed_above, crossed_below
-
-        # Buy: EMA cross up + RSI turning up from oversold
-        if crossed_above(ef, ef_prev, es, es_prev) and rsi > rsi_prev and rsi < 50:
-            conf = 55
-            if rsi < 30:
-                conf += 15
-            if check_volume(df, 1.2):
-                conf += 15
-            return SignalResult(Direction.BUY, min(90, conf),
-                f"Scalp BUY: EMA {ema_fast}/{ema_slow} cross, RSI={rsi:.1f}", self.name)
-
-        # Sell: EMA cross down + RSI turning down from overbought
-        if crossed_below(ef, ef_prev, es, es_prev) and rsi < rsi_prev and rsi > 50:
-            conf = 55
-            if rsi > 70:
-                conf += 15
-            if check_volume(df, 1.2):
-                conf += 15
-            return SignalResult(Direction.SELL, min(90, conf),
-                f"Scalp SELL: EMA {ema_fast}/{ema_slow} cross, RSI={rsi:.1f}", self.name)
-
-        return SignalResult.hold(self.name, f"No scalp signal (RSI={rsi:.1f})")
+        # Time-based exit
+        if symbol in self._entries:
+            held = (datetime.now(timezone.utc) - self._entries[symbol]).total_seconds()
+            if held > self.max_hold:
+                return Signal(
+                    symbol=symbol, side=OrderSide.SELL, strength=0.5,
+                    strategy=self.name,
+                    reason=f"Max hold time exceeded ({held:.0f}s)",
+                    reason_code="SCALP_TIMEOUT", price=close,
+                    order_type=OrderType.MARKET,
+                )
+        return None

@@ -1,54 +1,60 @@
-"""DCA (Dollar-Cost Averaging) Strategy."""
+"""Dollar-Cost Averaging strategy."""
 
 from __future__ import annotations
+
+import logging
+from typing import Optional
+
 import pandas as pd
-from scalpx.strategies.base import StrategyBase, safe_val
-from scalpx.core.types import Direction, SignalResult
+
+from scalpx.strategies.base import BaseStrategy
+from scalpx.core.types import OrderSide, OrderType, Signal
+
+logger = logging.getLogger("scalpx.strategy.dca")
 
 
-class DCAStrategy(StrategyBase):
-    """Dollar-cost averaging on dips with safety orders.
+class DCAStrategy(BaseStrategy):
+    name = "dca"
+    description = "DCA with increasing size on price drops."
 
-    Places base order, then safety orders at increasing price deviations.
-    Each safety order is larger by the multiplier factor.
-    """
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.initial_amount = self.params.get("initial_buy_amount", 100)
+        self.multiplier = self.params.get("dca_amount_multiplier", 1.5)
+        self.max_orders = self.params.get("max_dca_orders", 5)
+        self.deviation = self.params.get("dca_deviation_percent", 1.5)
+        self._dca_levels: dict[str, list[float]] = {}
 
-    name = "DCA"
-    strategy_id = "dca"
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        close = df["close"].iloc[-1]
+        levels = self._dca_levels.get(symbol, [])
 
-    def __init__(self, params=None):
-        super().__init__(params)
-        self._safety_order_count: int = 0
-        self._last_entry_price: float | None = None
+        if not levels:
+            # First entry
+            self._dca_levels[symbol] = [close]
+            return Signal(
+                symbol=symbol, side=OrderSide.BUY, strength=1.0,
+                strategy=self.name, reason="DCA initial entry",
+                reason_code="DCA_INITIAL", price=close,
+                amount=self.initial_amount,
+                order_type=OrderType.MARKET,
+            )
 
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        close = safe_val(df["close"], -1)
-        if close is None:
-            return SignalResult.hold(self.name, "No close price")
+        last_entry = levels[-1]
+        drop_pct = ((last_entry - close) / last_entry) * 100
 
-        max_safety = self.params.get("max_safety_orders", 3)
-        deviation_pct = self.params.get("price_deviation_pct", 1.0)
+        if drop_pct >= self.deviation and len(levels) < self.max_orders:
+            level_amount = self.initial_amount * (self.multiplier ** len(levels))
+            self._dca_levels[symbol].append(close)
+            return Signal(
+                symbol=symbol, side=OrderSide.BUY, strength=1.0,
+                strategy=self.name,
+                reason=f"DCA level {len(levels)}: price dropped {drop_pct:.2f}%",
+                reason_code=f"DCA_LEVEL_{len(levels)}",
+                price=close, amount=level_amount,
+                order_type=OrderType.MARKET,
+            )
+        return None
 
-        # Initial/base order
-        if self._last_entry_price is None:
-            self._last_entry_price = close
-            self._safety_order_count = 0
-            return SignalResult(Direction.BUY, 60, "DCA base order", self.name)
-
-        # Check for safety order trigger
-        drop_pct = (self._last_entry_price - close) / self._last_entry_price * 100
-
-        if drop_pct >= deviation_pct * (self._safety_order_count + 1) and self._safety_order_count < max_safety:
-            self._safety_order_count += 1
-            self._last_entry_price = close  # Update average
-            multiplier = self.params.get("multiplier", 1.5)
-            conf = 55 + min(25, int(drop_pct * 5))
-            return SignalResult(Direction.BUY, min(85, conf),
-                f"DCA safety order #{self._safety_order_count} (drop={drop_pct:.2f}%, mult={multiplier}x)", self.name)
-
-        # Reset after recovery (price above average by take-profit %)
-        if self._last_entry_price and close > self._last_entry_price * 1.02:
-            self._safety_order_count = 0
-            self._last_entry_price = None
-
-        return SignalResult.hold(self.name, f"No DCA trigger (drop={drop_pct:.2f}%)")
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        return None  # DCA typically held long-term

@@ -1,50 +1,68 @@
-"""EMA Crossover (9/21) — Scalping-optimized."""
+"""EMA Cross strategy."""
 
 from __future__ import annotations
-from typing import Dict, Optional
+
+from typing import Any, Optional
+
 import pandas as pd
-from scalpx.strategies.base import StrategyBase, safe_val, crossed_above, crossed_below
-from scalpx.core.types import Direction, SignalResult
+
+from scalpx.strategies.base import BaseStrategy
+from scalpx.indicators.trend import EMA
+from scalpx.core.types import OrderSide, OrderType, Signal
 
 
-class EMACrossover(StrategyBase):
-    """EMA Crossover with spread filter and slope confirmation."""
+class EMACrossStrategy(BaseStrategy):
+    name = "ema_cross"
+    description = "Buy when fast EMA crosses above slow EMA, sell on cross below."
 
-    name = "EMA Crossover (9/21)"
-    strategy_id = "ema_cross"
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.fast_period = self.params.get("fast_period", 9)
+        self.slow_period = self.params.get("slow_period", 21)
 
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        fast_period = self.params.get("fast", 9)
-        slow_period = self.params.get("slow", 21)
-        fc, sc = f"ema_{fast_period}", f"ema_{slow_period}"
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        ema_fast = EMA(self.fast_period).calculate(df)
+        ema_slow = EMA(self.slow_period).calculate(df)
 
-        if fc not in df.columns or sc not in df.columns:
-            return SignalResult.hold(self.name, f"Missing columns: {fc}/{sc}")
+        fast_col = f"ema_{self.fast_period}"
+        slow_col = f"ema_{self.slow_period}"
 
-        cf = safe_val(df[fc], -1)
-        cs = safe_val(df[sc], -1)
-        pf = safe_val(df[fc], -2)
-        ps = safe_val(df[sc], -2)
+        # Cross above: current fast > slow AND previous fast <= slow
+        if (
+            ema_fast[fast_col].iloc[-1] > ema_slow[slow_col].iloc[-1]
+            and ema_fast[fast_col].iloc[-2] <= ema_slow[slow_col].iloc[-2]
+        ):
+            return Signal(
+                symbol=symbol,
+                side=OrderSide.BUY,
+                strength=1.0,
+                strategy=self.name,
+                reason=f"EMA {self.fast_period} crossed above EMA {self.slow_period}",
+                reason_code="EMA_CROSS_UP",
+                price=df["close"].iloc[-1],
+                order_type=OrderType.MARKET,
+            )
+        return None
 
-        if any(v is None for v in [cf, cs, pf, ps]):
-            return SignalResult.hold(self.name, "NaN in EMA values")
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        ema_fast = EMA(self.fast_period).calculate(df)
+        ema_slow = EMA(self.slow_period).calculate(df)
 
-        price = safe_val(df["close"], -1) or 1
-        spread_pct = abs(cf - cs) / price * 100
-        min_spread = self.params.get("min_spread_pct", 0.05)
-        if spread_pct < min_spread:
-            return SignalResult.hold(self.name, f"EMA spread {spread_pct:.3f}% below {min_spread}% — choppy")
+        fast_col = f"ema_{self.fast_period}"
+        slow_col = f"ema_{self.slow_period}"
 
-        spread_score = min(30, int(spread_pct / 0.1 * 10))
-
-        if crossed_above(cf, pf, cs, ps):
-            conf = 55 + spread_score
-            return SignalResult(Direction.BUY, min(90, conf),
-                f"EMA {fast_period} crossed above {slow_period} (spread={spread_pct:.3f}%)", self.name)
-
-        if crossed_below(cf, pf, cs, ps):
-            conf = 55 + spread_score
-            return SignalResult(Direction.SELL, min(90, conf),
-                f"EMA {fast_period} crossed below {slow_period} (spread={spread_pct:.3f}%)", self.name)
-
-        return SignalResult.hold(self.name, "No crossover detected")
+        if (
+            ema_fast[fast_col].iloc[-1] < ema_slow[slow_col].iloc[-1]
+            and ema_fast[fast_col].iloc[-2] >= ema_slow[slow_col].iloc[-2]
+        ):
+            return Signal(
+                symbol=symbol,
+                side=OrderSide.SELL,
+                strength=1.0,
+                strategy=self.name,
+                reason=f"EMA {self.fast_period} crossed below EMA {self.slow_period}",
+                reason_code="EMA_CROSS_DOWN",
+                price=df["close"].iloc[-1],
+                order_type=OrderType.MARKET,
+            )
+        return None

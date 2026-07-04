@@ -1,58 +1,50 @@
-"""MACD Momentum — Scalping-optimized."""
+"""MACD strategy."""
 
 from __future__ import annotations
+
+from typing import Any, Optional
+
 import pandas as pd
-from scalpx.strategies.base import StrategyBase, safe_val
-from scalpx.core.types import Direction, SignalResult
+
+from scalpx.strategies.base import BaseStrategy
+from scalpx.indicators.momentum import MACD as MACDIndicator
+from scalpx.core.types import OrderSide, OrderType, Signal
 
 
-class MACDMomentum(StrategyBase):
-    """MACD histogram zero-cross with magnitude and velocity checks."""
+class MACDStrategy(BaseStrategy):
+    name = "macd"
+    description = "Buy on MACD bullish crossover, sell on bearish crossover."
 
-    name = "MACD Momentum"
-    strategy_id = "macd_momentum"
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.fast = self.params.get("fast_period", 12)
+        self.slow = self.params.get("slow_period", 26)
+        self.signal_p = self.params.get("signal_period", 9)
 
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        if "macd_hist" not in df.columns:
-            return SignalResult.hold(self.name, "Missing 'macd_hist' column")
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        result = MACDIndicator(self.fast, self.slow, self.signal_p).calculate(df)
+        macd = result["macd_line"]
+        signal = result["macd_signal"]
 
-        h = safe_val(df["macd_hist"], -1)
-        hp = safe_val(df["macd_hist"], -2)
-        if h is None or hp is None:
-            return SignalResult.hold(self.name, "NaN in MACD histogram")
+        if macd.iloc[-1] > signal.iloc[-1] and macd.iloc[-2] <= signal.iloc[-2]:
+            return Signal(
+                symbol=symbol, side=OrderSide.BUY, strength=1.0,
+                strategy=self.name, reason="MACD bullish crossover",
+                reason_code="MACD_CROSS_UP", price=df["close"].iloc[-1],
+                order_type=OrderType.MARKET,
+            )
+        return None
 
-        min_magnitude = self.params.get("min_histogram_magnitude", 0)
-        if min_magnitude > 0 and abs(h) < min_magnitude and abs(hp) < min_magnitude:
-            return SignalResult.hold(self.name, f"Histogram magnitude below threshold — noise")
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        result = MACDIndicator(self.fast, self.slow, self.signal_p).calculate(df)
+        macd = result["macd_line"]
+        signal = result["macd_signal"]
 
-        velocity = abs(h - hp)
-
-        if h > 0 and hp <= 0:
-            macd_confirm = True
-            if "macd" in df.columns and "macd_signal" in df.columns:
-                macd_val = safe_val(df["macd"], -1)
-                sig_val = safe_val(df["macd_signal"], -1)
-                if macd_val is not None and sig_val is not None:
-                    macd_confirm = macd_val > sig_val
-            conf = 55 + min(30, int(velocity * 1000))
-            reason = "MACD histogram crossed above zero"
-            if not macd_confirm:
-                conf -= 15
-                reason += " (MACD line weak)"
-            return SignalResult(Direction.BUY, min(90, conf), reason, self.name)
-
-        if h < 0 and hp >= 0:
-            macd_confirm = True
-            if "macd" in df.columns and "macd_signal" in df.columns:
-                macd_val = safe_val(df["macd"], -1)
-                sig_val = safe_val(df["macd_signal"], -1)
-                if macd_val is not None and sig_val is not None:
-                    macd_confirm = macd_val < sig_val
-            conf = 55 + min(30, int(velocity * 1000))
-            reason = "MACD histogram crossed below zero"
-            if not macd_confirm:
-                conf -= 15
-                reason += " (MACD line weak)"
-            return SignalResult(Direction.SELL, min(90, conf), reason, self.name)
-
-        return SignalResult.hold(self.name, "No MACD histogram crossover")
+        if macd.iloc[-1] < signal.iloc[-1] and macd.iloc[-2] >= signal.iloc[-2]:
+            return Signal(
+                symbol=symbol, side=OrderSide.SELL, strength=1.0,
+                strategy=self.name, reason="MACD bearish crossover",
+                reason_code="MACD_CROSS_DOWN", price=df["close"].iloc[-1],
+                order_type=OrderType.MARKET,
+            )
+        return None

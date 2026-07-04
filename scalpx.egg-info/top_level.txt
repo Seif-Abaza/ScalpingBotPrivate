@@ -1,2 +1,4 @@
 config
+dashboard
 scalpx
+tests

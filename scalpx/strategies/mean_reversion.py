@@ -1,60 +1,51 @@
-"""Mean Reversion Strategy."""
+"""Mean Reversion strategy using Z-Score."""
 
 from __future__ import annotations
-import pandas as pd
+
+from typing import Optional
+
 import numpy as np
-from scalpx.strategies.base import StrategyBase, safe_val
-from scalpx.core.types import Direction, SignalResult
+import pandas as pd
+
+from scalpx.strategies.base import BaseStrategy
+from scalpx.core.types import OrderSide, OrderType, Signal
 
 
-class MeanReversionStrategy(StrategyBase):
-    """Statistical mean reversion using z-score.
+class MeanReversionStrategy(BaseStrategy):
+    name = "mean_reversion"
+    description = "Enter when price deviates significantly from its mean (Z-Score)."
 
-    Buys when price is significantly below the mean (z < -threshold),
-    sells when significantly above (z > threshold).
-    """
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.lookback = self.params.get("lookback", 50)
+        self.entry_z = self.params.get("entry_z_score", 2.0)
+        self.exit_z = self.params.get("exit_z_score", 0.5)
 
-    name = "Mean Reversion"
-    strategy_id = "mean_reversion"
+    def _z_score(self, series: pd.Series, lookback: int) -> pd.Series:
+        mean = series.rolling(lookback).mean()
+        std = series.rolling(lookback).std()
+        return (series - mean) / std
 
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        z_threshold = self.params.get("z_threshold", 2.0)
-        lookback = self.params.get("lookback", 50)
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        z = self._z_score(df["close"], self.lookback)
+        if z.iloc[-1] < -self.entry_z and z.iloc[-2] >= -self.entry_z:
+            return Signal(
+                symbol=symbol, side=OrderSide.BUY, strength=min(abs(z.iloc[-1]) / self.entry_z, 2.0),
+                strategy=self.name,
+                reason=f"Z-Score {z.iloc[-1]:.2f} < -{self.entry_z} (oversold)",
+                reason_code="MR_ZSCORE_BUY", price=df["close"].iloc[-1],
+                order_type=OrderType.MARKET,
+            )
+        return None
 
-        if len(df) < lookback:
-            return SignalResult.hold(self.name, f"Need {lookback} candles")
-
-        close = safe_val(df["close"], -1)
-        if close is None:
-            return SignalResult.hold(self.name, "No close price")
-
-        # Calculate z-score
-        prices = df["close"].iloc[-lookback:].dropna()
-        if len(prices) < 20:
-            return SignalResult.hold(self.name, "Insufficient data for z-score")
-
-        mean = prices.mean()
-        std = prices.std()
-        if std == 0:
-            return SignalResult.hold(self.name, "Zero std deviation")
-
-        z_score = (close - mean) / std
-
-        # RSI for confirmation
-        rsi = safe_val(df["rsi"], -1) if "rsi" in df.columns else None
-
-        if z_score < -z_threshold:
-            conf = 55 + min(30, int(abs(z_score - z_threshold) * 15))
-            if rsi is not None and rsi < 35:
-                conf += 10
-            return SignalResult(Direction.BUY, min(90, conf),
-                f"Mean reversion BUY: z={z_score:.2f}, mean={mean:.4f}, RSI={rsi:.1f if rsi else 'N/A'}", self.name)
-
-        if z_score > z_threshold:
-            conf = 55 + min(30, int(abs(z_score - z_threshold) * 15))
-            if rsi is not None and rsi > 65:
-                conf += 10
-            return SignalResult(Direction.SELL, min(90, conf),
-                f"Mean reversion SELL: z={z_score:.2f}, mean={mean:.4f}, RSI={rsi:.1f if rsi else 'N/A'}", self.name)
-
-        return SignalResult.hold(self.name, f"z-score={z_score:.2f} within threshold")
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        z = self._z_score(df["close"], self.lookback)
+        if z.iloc[-1] > self.entry_z and z.iloc[-2] <= self.entry_z:
+            return Signal(
+                symbol=symbol, side=OrderSide.SELL, strength=min(abs(z.iloc[-1]) / self.entry_z, 2.0),
+                strategy=self.name,
+                reason=f"Z-Score {z.iloc[-1]:.2f} > {self.entry_z} (overbought)",
+                reason_code="MR_ZSCORE_SELL", price=df["close"].iloc[-1],
+                order_type=OrderType.MARKET,
+            )
+        return None

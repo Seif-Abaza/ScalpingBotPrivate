@@ -1,45 +1,47 @@
-"""SuperTrend Momentum Strategy."""
+"""SuperTrend strategy."""
 
 from __future__ import annotations
+
+from typing import Optional
+
 import pandas as pd
-from scalpx.strategies.base import StrategyBase, safe_val
-from scalpx.core.types import Direction, SignalResult
+
+from scalpx.strategies.base import BaseStrategy
+from scalpx.indicators.trend import SuperTrend as STIndicator
+from scalpx.core.types import OrderSide, OrderType, Signal
 
 
-class SuperTrendMomentum(StrategyBase):
-    """SuperTrend direction flip with distance-based confidence."""
+class SuperTrendStrategy(BaseStrategy):
+    name = "supertrend"
+    description = "Buy on SuperTrend bullish flip, sell on bearish flip."
 
-    name = "SuperTrend Momentum"
-    strategy_id = "supertrend_momentum"
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.atr_period = self.params.get("atr_period", 10)
+        self.multiplier = self.params.get("multiplier", 3.0)
 
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        p = self.params.get("period", 10)
-        m = self.params.get("multiplier", 3.0)
-        col = f"supertrend_dir_{p}_{m}"
-        val_col = f"supertrend_{p}_{m}"
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        result = STIndicator(self.atr_period, self.multiplier).calculate(df)
+        direction = result["supertrend_direction"]
 
-        if col not in df.columns:
-            return SignalResult.hold(self.name, f"Missing column: {col}")
+        if direction.iloc[-1] == 1 and direction.iloc[-2] == -1:
+            return Signal(
+                symbol=symbol, side=OrderSide.BUY, strength=1.0,
+                strategy=self.name, reason="SuperTrend flipped bullish",
+                reason_code="ST_FLIP_UP", price=df["close"].iloc[-1],
+                order_type=OrderType.MARKET,
+            )
+        return None
 
-        dc = safe_val(df[col], -1)
-        dp = safe_val(df[col], -2)
-        if dc is None or dp is None:
-            return SignalResult.hold(self.name, "NaN in SuperTrend direction")
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        result = STIndicator(self.atr_period, self.multiplier).calculate(df)
+        direction = result["supertrend_direction"]
 
-        dist_pct = 0
-        if val_col in df.columns:
-            st_val = safe_val(df[val_col], -1)
-            close = safe_val(df["close"], -1)
-            if st_val and close and st_val > 0:
-                dist_pct = abs(close - st_val) / st_val * 100
-
-        dist_score = min(25, int(dist_pct * 5))
-
-        if dc == 1 and dp == -1:
-            return SignalResult(Direction.BUY, 60 + dist_score,
-                f"SuperTrend flipped bullish (dist={dist_pct:.2f}%)", self.name)
-        if dc == -1 and dp == 1:
-            return SignalResult(Direction.SELL, 60 + dist_score,
-                f"SuperTrend flipped bearish (dist={dist_pct:.2f}%)", self.name)
-
-        return SignalResult.hold(self.name, f"SuperTrend direction={dc}")
+        if direction.iloc[-1] == -1 and direction.iloc[-2] == 1:
+            return Signal(
+                symbol=symbol, side=OrderSide.SELL, strength=1.0,
+                strategy=self.name, reason="SuperTrend flipped bearish",
+                reason_code="ST_FLIP_DOWN", price=df["close"].iloc[-1],
+                order_type=OrderType.MARKET,
+            )
+        return None

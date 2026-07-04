@@ -1,568 +1,500 @@
-"""ByBit exchange adapter — full futures/spot support via ccxt."""
+"""Bybit exchange adapter using pybit v5+."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, Callable, Optional
+from concurrent.futures import ThreadPoolExecutor
 
-import ccxt.async_support as ccxt
-import pandas as pd
+from pybit.unified_trading import HTTP, WebSocket
 
 from scalpx.exchange.base import BaseExchange
 from scalpx.core.types import (
-    BalanceInfo,
-    MarginMode,
-    OrderRequest,
-    OrderResult,
-    OrderSide,
-    OrderStatus,
-    OrderType,
-    PositionInfo,
-    PositionMode,
-    PositionSide,
-    TickerInfo,
+    Balance, MarginMode, OHLCV, Order, OrderRequest, OrderSide,
+    OrderStatus, OrderType, Position, PositionSide, Ticker, TimeInForce, Trade,
 )
 
-log = logging.getLogger("scalpx.exchange.bybit")
+logger = logging.getLogger("scalpx.exchange.bybit")
 
-# Retryable error types
-_RETRYABLE_ERRORS = (
-    ccxt.NetworkError,
-    ccxt.ExchangeNotAvailable,
-    ccxt.RequestTimeout,
-    ccxt.DDoSProtection,
-    ccxt.RateLimitExceeded,
-)
+_executor = ThreadPoolExecutor(max_workers=4)
 
 
-class ByBitExchange(BaseExchange):
-    """ByBit exchange adapter with full futures and spot support.
+def _map_order_type(order_type: OrderType) -> str:
+    mapping = {
+        OrderType.MARKET: "Market",
+        OrderType.LIMIT: "Limit",
+        OrderType.STOP: "Stop",
+        OrderType.STOP_MARKET: "Market",
+        OrderType.TAKE_PROFIT: "Limit",
+        OrderType.TAKE_PROFIT_MARKET: "Market",
+        OrderType.TRAILING_STOP: "Market",
+    }
+    return mapping.get(order_type, "Market")
 
-    Features:
-    - Testnet and Mainnet
-    - Market/Limit/Stop/StopLimit orders
-    - TP/SL/Trailing Stop
-    - Hedge and One-way mode
-    - Isolated/Cross margin
-    - Automatic retry with backoff
-    """
 
-    def __init__(
-        self,
-        api_key: str,
-        api_secret: str,
-        sandbox: bool = True,
-        trading_mode: str = "futures",
-        **kwargs: Any,
-    ):
-        log.debug(
-            "ENTER ByBitExchange.__init__ | api_key=...%s sandbox=%s trading_mode=%s",
-            api_key[-4:],
-            sandbox,
-            trading_mode,
+def _map_status(status: str) -> OrderStatus:
+    mapping = {
+        "New": OrderStatus.OPEN,
+        "PartiallyFilled": OrderStatus.PARTIALLY_FILLED,
+        "Untriggered": OrderStatus.OPEN,
+        "Filled": OrderStatus.FILLED,
+        "Cancelled": OrderStatus.CANCELLED,
+        "Rejected": OrderStatus.REJECTED,
+        "Deactivated": OrderStatus.CANCELLED,
+    }
+    return mapping.get(status, OrderStatus.PENDING)
+
+
+class BybitExchange(BaseExchange):
+    """Bybit Unified Trading API adapter."""
+
+    def __init__(self, config: dict[str, Any]) -> None:
+        super().__init__(config)
+        self._client: Optional[HTTP] = None
+        self._ws_public: Optional[WebSocket] = None
+        self._ws_private: Optional[WebSocket] = None
+        self._category = config.get("default_type", "linear")
+
+    async def initialize(self) -> None:
+        api_key = self.config.get("api_key", "")
+        api_secret = self.config.get("api_secret", "")
+
+        self._client = HTTP(
+            testnet=self.testnet,
+            api_key=api_key,
+            api_secret=api_secret,
+            recv_window=self.config.get("recv_window", 5000),
         )
-        super().__init__(api_key, api_secret, sandbox, **kwargs)
-        self._trading_mode = trading_mode
-        self._exchange: ccxt.bybit | None = None
-        self._max_retries = kwargs.get("max_retries", 3)
-        self._markets: dict[str, Any] = {}
-        log.debug("EXIT ByBitExchange.__init__ | created with max_retries=%d", self._max_retries)
-
-    @property
-    def exchange_id(self) -> str:
-        log.debug("ENTER ByBitExchange.exchange_id")
-        log.debug("EXIT ByBitExchange.exchange_id | returned='bybit'")
-        return "bybit"
-
-    async def connect(self) -> None:
-        """Initialize ccxt ByBit client and load markets."""
-        log.debug(
-            "ENTER ByBitExchange.connect | sandbox=%s trading_mode=%s",
-            self.sandbox,
-            self._trading_mode,
-        )
-        log.info("Connecting to ByBit (sandbox=%s, mode=%s)", self.sandbox, self._trading_mode)
-        ccxt_type = "swap" if self._trading_mode == "futures" else self._trading_mode
-        opts: dict[str, Any] = {
-            "apiKey": self.api_key,
-            "secret": self.api_secret,
-            "enableRateLimit": True,
-            "options": {
-                "defaultType": ccxt_type,
-                "recvWindow": 10000,
-            },
-        }
-        if self.sandbox:
-            opts["sandbox"] = True
 
         try:
-            self._exchange = ccxt.bybit(opts)
-            log.debug("Loading markets from ByBit...")
-            self._markets = await self._exchange.load_markets()
-        except ccxt.AuthenticationError as e:
-            log.error("Bybit authentication failed: %s", e)
-            self._exchange = None
-            raise
-        except _RETRYABLE_ERRORS as e:
-            log.error("Bybit connection failed (retryable): %s", e)
-            if self._exchange:
-                await self._exchange.close()
-                self._exchange = None
-            raise
+            result = self._client.get_server_time()
+            if result.get("retCode") == 0:
+                logger.info("Connected to Bybit %s", "TESTNET" if self.testnet else "MAINNET")
+            else:
+                raise ConnectionError(f"Bybit server error: {result.get('retMsg')}")
         except Exception as e:
-            log.error("Bybit connection failed: %s", e)
-            if self._exchange:
-                await self._exchange.close()
-                self._exchange = None
+            logger.error("Failed to connect to Bybit: %s", e)
             raise
 
-        self._connected = True
-        log.debug("EXIT ByBitExchange.connect | connected=True markets=%d", len(self._markets))
-        log.info(
-            "ByBit connected (sandbox=%s, mode=%s, markets=%d)",
-            self.sandbox,
-            self._trading_mode,
-            len(self._markets),
+        logger.info("Bybit exchange initialized (category=%s)", self._category)
+
+    async def close(self) -> None:
+        if self._ws_public:
+            self._ws_public.exit()
+        if self._ws_private:
+            self._ws_private.exit()
+        logger.info("Bybit connections closed")
+
+    def _run_sync(self, func, *args, **kwargs) -> Any:
+        """Run synchronous pybit call in thread pool."""
+        loop = asyncio.get_event_loop()
+        return loop.run_in_executor(_executor, lambda: func(*args, **kwargs))
+
+    # ── Market Data ───────────────────────────────────────
+
+    async def get_ticker(self, symbol: str) -> Ticker:
+        result = await self._run_sync(
+            self._client.get_tickers, category=self._category, symbol=symbol
         )
-
-    async def disconnect(self) -> None:
-        log.debug("ENTER ByBitExchange.disconnect")
-        if self._exchange:
-            await self._exchange.close()
-            self._connected = False
-            log.debug("EXIT ByBitExchange.disconnect | disconnected=True")
-            log.info("ByBit disconnected")
-
-    # ─── Market Data ─────────────────────────────────────────────────────
-
-    async def fetch_balance(self, currency: str = "USDT") -> BalanceInfo:
-        log.debug("ENTER ByBitExchange.fetch_balance | currency=%s", currency)
-        bal = await self._retry(self._exchange.fetch_balance)
-        usdt = bal.get(currency, {})
-        result = BalanceInfo(
-            free=float(usdt.get("free", 0)),
-            used=float(usdt.get("used", 0)),
-            total=float(usdt.get("total", 0)),
-            currency=currency,
-            unrealized_pnl=float(bal.get("info", {}).get("totalPerpUnrealisedPnl", 0)),
-        )
-        log.debug("EXIT ByBitExchange.fetch_balance | returned=%s", result)
-        return result
-
-    async def fetch_ticker(self, symbol: str) -> TickerInfo:
-        log.debug("ENTER ByBitExchange.fetch_ticker | symbol=%s", symbol)
-        t = await self._retry(self._exchange.fetch_ticker, symbol)
-        result = TickerInfo(
+        t = result.get("result", {}).get("list", [{}])[0]
+        return Ticker(
             symbol=symbol,
-            last=float(t.get("last") or 0),
-            bid=float(t.get("bid") or 0),
-            ask=float(t.get("ask") or 0),
-            high=float(t.get("high") or 0),
-            low=float(t.get("low") or 0),
-            volume=float(t.get("baseVolume") or 0),
-            quote_volume=float(t.get("quoteVolume") or 0),
-            change_pct=float(t.get("percentage") or 0),
-            timestamp=float(t.get("timestamp") or 0),
+            timestamp=datetime.now(timezone.utc),
+            bid=float(t.get("bid1Price", 0)),
+            ask=float(t.get("ask1Price", 0)),
+            last=float(t.get("lastPrice", 0)),
+            volume_24h=float(t.get("volume24h", 0)),
+            high_24h=float(t.get("highPrice24h", 0)),
+            low_24h=float(t.get("lowPrice24h", 0)),
+            change_24h=float(t.get("price24hPcnt", 0)),
         )
-        log.debug("EXIT ByBitExchange.fetch_ticker | returned=%s", result)
-        return result
 
-    async def fetch_tickers(self, symbols: list[str] | None = None) -> dict[str, dict[str, Any]]:
-        log.debug("ENTER ByBitExchange.fetch_tickers | symbols=%s", symbols)
-        tickers = await self._retry(self._exchange.fetch_tickers, symbols)
-        result = {}
-        for sym, t in tickers.items():
-            result[sym] = {
-                "last": float(t.get("last") or 0),
-                "bid": float(t.get("bid") or 0),
-                "ask": float(t.get("ask") or 0),
-                "base_volume": float(t.get("baseVolume") or 0),
-                "quote_volume": float(t.get("quoteVolume") or 0),
-                "change_pct": float(t.get("percentage") or 0),
-            }
-        log.debug("EXIT ByBitExchange.fetch_tickers | returned=%d tickers", len(result))
-        return result
-
-    async def fetch_ohlcv(
+    async def get_ohlcv(
         self, symbol: str, timeframe: str = "1m", limit: int = 200
-    ) -> pd.DataFrame | None:
-        log.debug(
-            "ENTER ByBitExchange.fetch_ohlcv | symbol=%s timeframe=%s limit=%d",
-            symbol,
-            timeframe,
-            limit,
-        )
-        raw = await self._retry(self._exchange.fetch_ohlcv, symbol, timeframe, limit=limit)
-        if not raw:
-            log.debug("EXIT ByBitExchange.fetch_ohlcv | returned=None (no data)")
-            return None
-        df = pd.DataFrame(raw, columns=["timestamp", "open", "high", "low", "close", "volume"])
-        df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms")
-        log.debug("EXIT ByBitExchange.fetch_ohlcv | returned=DataFrame rows=%d", len(df))
-        return df
-
-    async def fetch_order_book(self, symbol: str, depth: int = 20) -> dict[str, Any]:
-        log.debug("ENTER ByBitExchange.fetch_order_book | symbol=%s depth=%d", symbol, depth)
-        ob = await self._retry(self._exchange.fetch_order_book, symbol, depth)
-        result = {
-            "bids": ob.get("bids", []),
-            "asks": ob.get("asks", []),
-            "timestamp": ob.get("timestamp"),
+    ) -> list[OHLCV]:
+        interval_map = {
+            "1m": "1", "3m": "3", "5m": "5", "15m": "15", "30m": "30",
+            "1h": "60", "2h": "120", "4h": "240", "6h": "360",
+            "12h": "720", "1d": "D", "1w": "W",
         }
-        log.debug(
-            "EXIT ByBitExchange.fetch_order_book | returned=bids=%d asks=%d",
-            len(result["bids"]),
-            len(result["asks"]),
+        interval = interval_map.get(timeframe, "1")
+
+        result = await self._run_sync(
+            self._client.get_kline,
+            category=self._category,
+            symbol=symbol,
+            interval=interval,
+            limit=limit,
         )
-        return result
+        candles = result.get("result", {}).get("list", [])
+        ohlcv_list = []
+        for c in candles:
+            ohlcv_list.append(OHLCV(
+                symbol=symbol,
+                timestamp=datetime.fromtimestamp(int(c[0]) / 1000, tz=timezone.utc),
+                open=float(c[1]),
+                high=float(c[2]),
+                low=float(c[3]),
+                close=float(c[4]),
+                volume=float(c[5]),
+                timeframe=timeframe,
+            ))
+        ohlcv_list.reverse()
+        return ohlcv_list
 
-    # ─── Order Management ────────────────────────────────────────────────
-
-    async def create_order(self, request: OrderRequest) -> OrderResult:
-        """Create an order with full ByBit parameter support."""
-        log.debug(
-            "ENTER ByBitExchange.create_order | symbol=%s side=%s type=%s amount=%s price=%s",
-            request.symbol,
-            request.side,
-            request.order_type,
-            request.amount,
-            request.price,
+    async def get_orderbook(self, symbol: str, limit: int = 20) -> dict[str, Any]:
+        result = await self._run_sync(
+            self._client.get_orderbook,
+            category=self._category,
+            symbol=symbol,
+            limit=limit,
         )
-        params: dict[str, Any] = {}
+        book = result.get("result", {})
+        return {
+            "bids": [(float(p), float(q)) for p, q in book.get("b", [])],
+            "asks": [(float(p), float(q)) for p, q in book.get("a", [])],
+            "timestamp": book.get("ts"),
+        }
 
-        # TP/SL
-        if request.take_profit:
-            params["takeProfit"] = str(self.price_to_precision(request.symbol, request.take_profit))
-        if request.stop_loss:
-            params["stopLoss"] = str(self.price_to_precision(request.symbol, request.stop_loss))
-        if request.trailing_stop:
-            params["trailingStop"] = str(request.trailing_stop)
+    async def get_recent_trades(self, symbol: str, limit: int = 50) -> list[Trade]:
+        result = await self._run_sync(
+            self._client.get_public_trade_history,
+            category=self._category,
+            symbol=symbol,
+            limit=limit,
+        )
+        trades = []
+        for t in result.get("result", {}).get("list", []):
+            trades.append(Trade(
+                id=t.get("execId", ""),
+                symbol=symbol,
+                timestamp=datetime.fromtimestamp(int(t.get("time", 0)) / 1000, tz=timezone.utc),
+                price=float(t.get("price", 0)),
+                amount=float(t.get("size", 0)),
+                side=OrderSide.BUY if t.get("side") == "Buy" else OrderSide.SELL,
+            ))
+        return trades
 
-        # Order flags
+    async def get_funding_rate(self, symbol: str) -> dict[str, Any]:
+        result = await self._run_sync(
+            self._client.get_funding_rate_history,
+            category=self._category,
+            symbol=symbol,
+            limit=1,
+        )
+        rates = result.get("result", {}).get("list", [])
+        if rates:
+            return {
+                "funding_rate": float(rates[0].get("fundingRate", 0)),
+                "funding_time": rates[0].get("fundingRateTimestamp"),
+            }
+        return {"funding_rate": 0.0, "funding_time": None}
+
+    async def get_open_interest(self, symbol: str) -> dict[str, Any]:
+        result = await self._run_sync(
+            self._client.get_open_interest,
+            category=self._category,
+            symbol=symbol,
+            intervalTime="5min",
+            limit=1,
+        )
+        data = result.get("result", {}).get("list", [])
+        if data:
+            return {
+                "open_interest": float(data[0].get("openInterest", 0)),
+                "timestamp": data[0].get("timestamp"),
+            }
+        return {"open_interest": 0.0, "timestamp": None}
+
+    # ── Orders ────────────────────────────────────────────
+
+    async def place_order(self, request: OrderRequest) -> Order:
+        params: dict[str, Any] = {
+            "category": self._category,
+            "symbol": request.symbol,
+            "side": "Buy" if request.side == OrderSide.BUY else "Sell",
+            "orderType": _map_order_type(request.order_type),
+            "qty": str(request.amount),
+            "timeInForce": request.time_in_force.value if request.time_in_force else "GTC",
+            "orderLinkId": request.client_order_id,
+        }
+
+        if request.price is not None:
+            params["price"] = str(request.price)
+
+        if request.stop_price is not None:
+            params["stopLoss"] = str(request.stop_price)
+
+        if request.take_profit is not None:
+            params["takeProfit"] = str(request.take_profit)
+
         if request.reduce_only:
             params["reduceOnly"] = True
+
         if request.close_on_trigger:
             params["closeOnTrigger"] = True
+
         if request.post_only:
-            params["postOnly"] = True
-        if request.time_in_force and request.time_in_force != "GTC":
-            params["timeInForce"] = request.time_in_force
+            params["timeInForce"] = "PO"
 
-        # Leverage
-        if request.leverage:
-            try:
-                await self._exchange.set_leverage(request.leverage, request.symbol)
-            except Exception as e:
-                log.warning("Set leverage failed: %s", e)
+        if request.trailing_stop_callback is not None:
+            params["trailingStop"] = str(request.trailing_stop_callback)
 
-        # Margin mode
-        if request.margin_mode:
-            try:
-                mode = "isolated" if request.margin_mode == MarginMode.ISOLATED else "cross"
-                await self._exchange.set_margin_mode(mode, request.symbol)
-            except Exception as e:
-                log.warning("Set margin mode failed: %s", e)
+        result = await self._run_sync(self._client.place_order, **params)
 
-        # Create order
-        amount = self.amount_to_precision(request.symbol, request.amount)
+        if result.get("retCode") != 0:
+            error_msg = result.get("retMsg", "Unknown error")
+            logger.error("Order failed: %s (code=%s)", error_msg, result.get("retCode"))
+            raise RuntimeError(f"Bybit order error: {error_msg}")
 
-        if request.order_type == OrderType.MARKET:
-            if request.side == OrderSide.BUY:
-                order = await self._retry(
-                    self._exchange.create_market_buy_order, request.symbol, amount, params=params
-                )
-            else:
-                order = await self._retry(
-                    self._exchange.create_market_sell_order, request.symbol, amount, params=params
-                )
-        elif request.order_type == OrderType.LIMIT:
-            price = self.price_to_precision(request.symbol, request.price or 0)
-            if request.side == OrderSide.BUY:
-                order = await self._retry(
-                    self._exchange.create_limit_buy_order,
-                    request.symbol,
-                    amount,
-                    price,
-                    params=params,
-                )
-            else:
-                order = await self._retry(
-                    self._exchange.create_limit_sell_order,
-                    request.symbol,
-                    amount,
-                    price,
-                    params=params,
-                )
-        elif request.order_type == OrderType.STOP:
-            stop_price = self.price_to_precision(request.symbol, request.stop_price or 0)
-            params["triggerPrice"] = str(stop_price)
-            if request.side == OrderSide.BUY:
-                order = await self._retry(
-                    self._exchange.create_market_buy_order, request.symbol, amount, params=params
-                )
-            else:
-                order = await self._retry(
-                    self._exchange.create_market_sell_order, request.symbol, amount, params=params
-                )
-        elif request.order_type == OrderType.STOP_LIMIT:
-            stop_price = self.price_to_precision(request.symbol, request.stop_price or 0)
-            price = self.price_to_precision(request.symbol, request.price or 0)
-            params["triggerPrice"] = str(stop_price)
-            params["stopPrice"] = str(stop_price)
-            if request.side == OrderSide.BUY:
-                order = await self._retry(
-                    self._exchange.create_limit_buy_order,
-                    request.symbol,
-                    amount,
-                    price,
-                    params=params,
-                )
-            else:
-                order = await self._retry(
-                    self._exchange.create_limit_sell_order,
-                    request.symbol,
-                    amount,
-                    price,
-                    params=params,
-                )
-        else:
-            # Default to market
-            if request.side == OrderSide.BUY:
-                order = await self._retry(
-                    self._exchange.create_market_buy_order, request.symbol, amount, params=params
-                )
-            else:
-                order = await self._retry(
-                    self._exchange.create_market_sell_order, request.symbol, amount, params=params
-                )
+        order_data = result.get("result", {})
+        return Order(
+            id=order_data.get("orderId", ""),
+            client_order_id=order_data.get("orderLinkId", request.client_order_id),
+            symbol=request.symbol,
+            side=request.side,
+            order_type=request.order_type,
+            status=OrderStatus.OPEN,
+            amount=request.amount,
+            price=request.price,
+            strategy=request.strategy,
+            reason=request.reason,
+            reason_code=request.reason_code,
+        )
 
-        result = self._parse_order_result(order)
-        log.debug("EXIT ByBitExchange.create_order | returned=%s", result)
-        return result
+    async def cancel_order(self, symbol: str, order_id: str) -> bool:
+        result = await self._run_sync(
+            self._client.cancel_order,
+            category=self._category,
+            symbol=symbol,
+            orderId=order_id,
+        )
+        return result.get("retCode") == 0
 
-    async def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
-        log.debug("ENTER ByBitExchange.cancel_order | order_id=%s symbol=%s", order_id, symbol)
-        order = await self._retry(self._exchange.cancel_order, order_id, symbol)
-        result = self._parse_order_result(order)
-        log.debug("EXIT ByBitExchange.cancel_order | returned=%s", result)
-        return result
+    async def cancel_all_orders(self, symbol: str) -> bool:
+        result = await self._run_sync(
+            self._client.cancel_all_orders,
+            category=self._category,
+            symbol=symbol,
+        )
+        return result.get("retCode") == 0
 
     async def modify_order(
-        self,
-        order_id: str,
-        symbol: str,
-        price: float | None = None,
-        amount: float | None = None,
-        stop_price: float | None = None,
-    ) -> OrderResult:
-        print(
-            f"[ENTER] ByBitExchange.modify_order | order_id={order_id} symbol={symbol} price={price} amount={amount} stop_price={stop_price}"
+        self, symbol: str, order_id: str, price: Optional[float] = None,
+        amount: Optional[float] = None, stop_price: Optional[float] = None,
+    ) -> Order:
+        params: dict[str, Any] = {
+            "category": self._category,
+            "symbol": symbol,
+            "orderId": order_id,
+        }
+        if price is not None:
+            params["price"] = str(price)
+        if amount is not None:
+            params["qty"] = str(amount)
+        if stop_price is not None:
+            params["stopLoss"] = str(stop_price)
+
+        result = await self._run_sync(self._client.amend_order, **params)
+        if result.get("retCode") != 0:
+            raise RuntimeError(f"Amend failed: {result.get('retMsg')}")
+
+        order_data = result.get("result", {})
+        return Order(
+            id=order_data.get("orderId", order_id),
+            client_order_id=order_data.get("orderLinkId", ""),
+            symbol=symbol,
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            status=OrderStatus.OPEN,
+            amount=amount or 0,
+            price=price,
         )
-        params: dict[str, Any] = {}
-        if stop_price:
-            params["triggerPrice"] = str(self.price_to_precision(symbol, stop_price))
-        order = await self._retry(
-            self._exchange.edit_order,
-            order_id,
-            symbol,
-            None,  # order_type
-            None,  # side
-            self.amount_to_precision(symbol, amount) if amount else None,
-            self.price_to_precision(symbol, price) if price else None,
-            params,
+
+    async def get_order(self, symbol: str, order_id: str) -> Order:
+        result = await self._run_sync(
+            self._client.get_order_history,
+            category=self._category,
+            symbol=symbol,
+            orderId=order_id,
         )
-        result = self._parse_order_result(order)
-        print(f"[EXIT] ByBitExchange.modify_order | returned={result}")
-        return result
+        orders = result.get("result", {}).get("list", [])
+        if not orders:
+            raise ValueError(f"Order {order_id} not found")
+        return self._parse_order(orders[0], symbol)
 
-    async def fetch_open_orders(self, symbol: str | None = None) -> list[OrderResult]:
-        print(f"[ENTER] ByBitExchange.fetch_open_orders | symbol={symbol}")
-        orders = await self._retry(self._exchange.fetch_open_orders, symbol)
-        result = [self._parse_order_result(o) for o in orders]
-        print(f"[EXIT] ByBitExchange.fetch_open_orders | returned={len(result)} orders")
-        return result
+    async def get_open_orders(self, symbol: Optional[str] = None) -> list[Order]:
+        params: dict[str, Any] = {"category": self._category}
+        if symbol:
+            params["symbol"] = symbol
+        result = await self._run_sync(self._client.get_open_orders, **params)
+        orders = []
+        for o in result.get("result", {}).get("list", []):
+            orders.append(self._parse_order(o, o.get("symbol", "")))
+        return orders
 
-    async def fetch_order(self, order_id: str, symbol: str) -> OrderResult:
-        print(f"[ENTER] ByBitExchange.fetch_order | order_id={order_id} symbol={symbol}")
-        order = await self._retry(self._exchange.fetch_order, order_id, symbol)
-        result = self._parse_order_result(order)
-        print(f"[EXIT] ByBitExchange.fetch_order | returned={result}")
-        return result
+    def _parse_order(self, data: dict, symbol: str) -> Order:
+        side = OrderSide.BUY if data.get("side") == "Buy" else OrderSide.SELL
+        return Order(
+            id=data.get("orderId", ""),
+            client_order_id=data.get("orderLinkId", ""),
+            symbol=symbol,
+            side=side,
+            order_type=OrderType.LIMIT,
+            status=_map_status(data.get("orderStatus", "")),
+            amount=float(data.get("qty", 0)),
+            filled=float(data.get("cumExecQty", 0)),
+            remaining=float(data.get("qty", 0)) - float(data.get("cumExecQty", 0)),
+            price=float(data.get("price", 0)) if data.get("price") else None,
+            average_price=float(data.get("avgPrice", 0)) if data.get("avgPrice") else None,
+            stop_price=float(data.get("stopLoss", 0)) if data.get("stopLoss") else None,
+            fee=float(data.get("cumExecFee", 0)),
+            created_at=datetime.fromtimestamp(
+                int(data.get("createdTime", 0)) / 1000, tz=timezone.utc
+            ),
+        )
 
-    # ─── Position Management ─────────────────────────────────────────────
+    # ── Positions ─────────────────────────────────────────
 
-    async def fetch_positions(self, symbols: list[str] | None = None) -> list[PositionInfo]:
-        print(f"[ENTER] ByBitExchange.fetch_positions | symbols={symbols}")
-        positions = await self._retry(self._exchange.fetch_positions, symbols)
-        result = []
-        for p in positions:
-            size = abs(float(p.get("contracts", 0)))
+    async def get_positions(self, symbol: Optional[str] = None) -> list[Position]:
+        params: dict[str, Any] = {"category": self._category}
+        if symbol:
+            params["symbol"] = symbol
+        result = await self._run_sync(self._client.get_positions, **params)
+        positions = []
+        for p in result.get("result", {}).get("list", []):
+            size = float(p.get("size", 0))
             if size == 0:
                 continue
-            side_str = p.get("side", "long")
-            side = PositionSide.LONG if side_str == "long" else PositionSide.SHORT
-            result.append(
-                PositionInfo(
-                    symbol=p.get("symbol", ""),
-                    side=side,
-                    size=size,
-                    entry_price=float(p.get("entryPrice", 0)),
-                    mark_price=float(p.get("markPrice", 0)),
-                    liquidation_price=float(p.get("liquidationPrice", 0) or 0),
-                    unrealized_pnl=float(p.get("unrealizedPnl", 0)),
-                    leverage=int(p.get("leverage", 1) or 1),
-                    margin_mode=MarginMode.ISOLATED
-                    if p.get("marginMode") == "isolated"
-                    else MarginMode.CROSS,
-                )
-            )
-        print(f"[EXIT] ByBitExchange.fetch_positions | returned={len(result)} positions")
-        return result
+            side_str = p.get("side", "Buy")
+            pos_side = PositionSide.LONG if side_str == "Buy" else PositionSide.SHORT
+            positions.append(Position(
+                symbol=p.get("symbol", ""),
+                side=pos_side,
+                size=size,
+                entry_price=float(p.get("avgPrice", 0)),
+                mark_price=float(p.get("markPrice", 0)),
+                liquidation_price=float(p.get("liqPrice", 0)) if p.get("liqPrice") else 0,
+                leverage=int(float(p.get("leverage", 1))),
+                unrealized_pnl=float(p.get("unrealisedPnl", 0)),
+                realized_pnl=float(p.get("cumRealisedPnl", 0)),
+                margin_mode=(
+                    MarginMode.ISOLATED if p.get("marginMode") == "ISOLATED"
+                    else MarginMode.CROSS
+                ),
+            ))
+        return positions
 
-    async def close_position(self, symbol: str, side: str, amount: float) -> OrderResult:
-        print(f"[ENTER] ByBitExchange.close_position | symbol={symbol} side={side} amount={amount}")
-        params = {"reduceOnly": True}
-        amount = self.amount_to_precision(symbol, amount)
-        if side == "buy":
-            order = await self._retry(
-                self._exchange.create_market_sell_order, symbol, amount, params=params
-            )
-        else:
-            order = await self._retry(
-                self._exchange.create_market_buy_order, symbol, amount, params=params
-            )
-        result = self._parse_order_result(order)
-        print(f"[EXIT] ByBitExchange.close_position | returned={result}")
-        return result
-
-    # ─── Account Settings ────────────────────────────────────────────────
-
-    async def set_leverage(self, symbol: str, leverage: int) -> None:
-        print(f"[ENTER] ByBitExchange.set_leverage | symbol={symbol} leverage={leverage}")
-        await self._retry(self._exchange.set_leverage, leverage, symbol)
-        print(f"[EXIT] ByBitExchange.set_leverage | done")
-        log.info("Leverage set to %d for %s", leverage, symbol)
-
-    async def set_margin_mode(self, symbol: str, mode: MarginMode) -> None:
-        print(f"[ENTER] ByBitExchange.set_margin_mode | symbol={symbol} mode={mode}")
-        mode_str = "isolated" if mode == MarginMode.ISOLATED else "cross"
-        await self._retry(self._exchange.set_margin_mode, mode_str, symbol)
-        print(f"[EXIT] ByBitExchange.set_margin_mode | done")
-        log.info("Margin mode set to %s for %s", mode_str, symbol)
-
-    async def set_position_mode(self, mode: PositionMode) -> None:
-        print(f"[ENTER] ByBitExchange.set_position_mode | mode={mode}")
-        hedge = mode == PositionMode.HEDGE
-        await self._retry(self._exchange.set_position_mode, hedge)
-        print(f"[EXIT] ByBitExchange.set_position_mode | done")
-        log.info("Position mode set to %s", mode.value)
-
-    # ─── Helpers ─────────────────────────────────────────────────────────
-
-    def amount_to_precision(self, symbol: str, amount: float) -> float:
-        if self._exchange and symbol in self._markets:
-            result = float(self._exchange.amount_to_precision(symbol, amount))
-            print(
-                f"[EXIT] ByBitExchange.amount_to_precision | symbol={symbol} input={amount} returned={result}"
-            )
-            return result
-        print(
-            f"[EXIT] ByBitExchange.amount_to_precision | symbol={symbol} no exchange, returned={amount}"
+    async def set_leverage(self, symbol: str, leverage: int) -> bool:
+        result = await self._run_sync(
+            self._client.set_leverage,
+            category=self._category,
+            symbol=symbol,
+            buyLeverage=str(leverage),
+            sellLeverage=str(leverage),
         )
-        return amount
+        code = result.get("retCode", -1)
+        msg = result.get("retMsg", "")
 
-    def price_to_precision(self, symbol: str, price: float) -> float:
-        if self._exchange and symbol in self._markets:
-            result = float(self._exchange.price_to_precision(symbol, price))
-            print(
-                f"[EXIT] ByBitExchange.price_to_precision | symbol={symbol} input={price} returned={result}"
-            )
-            return result
-        print(
-            f"[EXIT] ByBitExchange.price_to_precision | symbol={symbol} no exchange, returned={price}"
-        )
-        return price
+        if code == 0:
+            logger.info("Set leverage for %s to %dx", symbol, leverage)
+            return True
 
-    async def _retry(self, fn, *args, **kwargs) -> Any:
-        """Execute with retry and exponential backoff."""
-        print(f"[ENTER] ByBitExchange._retry | fn={fn.__name__ if hasattr(fn, '__name__') else fn}")
-        last_error: Exception | None = None
-        for attempt in range(self._max_retries):
-            try:
-                result = await fn(*args, **kwargs)
-                print(
-                    f"[EXIT] ByBitExchange._retry | fn={fn.__name__ if hasattr(fn, '__name__') else fn} attempt={attempt + 1} succeeded"
-                )
-                return result
-            except _RETRYABLE_ERRORS as e:
-                last_error = e
-                wait = 2**attempt
-                log.warning(
-                    "Retry %d/%d after %ds: %s",
-                    attempt + 1,
-                    self._max_retries,
-                    wait,
-                    e,
-                )
-                await asyncio.sleep(wait)
-            except ccxt.AuthenticationError:
-                print(f"[EXIT] ByBitExchange._retry | AuthenticationError raised")
-                raise
-            except ccxt.ExchangeError as e:
-                log.error("Exchange error: %s", e)
-                print(f"[EXIT] ByBitExchange._retry | ExchangeError: {e}")
-                raise
-            except Exception as e:
-                last_error = e
-                try:
-                    log.error("Unexpected error in _retry: %s", e)
-                except Exception:
-                    pass
-                print(f"[EXIT] ByBitExchange._retry | UnexpectedError: {e}")
-                raise
-        if last_error is not None:
-            print(
-                f"[EXIT] ByBitExchange._retry | exhausted after {self._max_retries} attempts, raising last_error"
-            )
-            raise last_error
-        print(f"[EXIT] ByBitExchange._retry | exhausted with no error, raising RuntimeError")
-        raise RuntimeError("_retry exhausted with no recorded error")
+        # 110043 = "leverage not modified" — already at requested value, not an error
+        if code == 110043:
+            logger.debug("Leverage for %s already at %dx", symbol, leverage)
+            return True
 
-    def _parse_order_result(self, order: dict[str, Any]) -> OrderResult:
-        """Parse ccxt order dict into OrderResult."""
-        print(
-            f"[ENTER] ByBitExchange._parse_order_result | order_id={order.get('id', '')} status={order.get('status', '')}"
+        logger.warning("Set leverage failed for %s: %s (code=%d)", symbol, msg, code)
+        return False
+
+    async def set_margin_mode(self, symbol: str, mode: str) -> bool:
+        trade_mode = 0 if mode == "cross" else 1
+        result = await self._run_sync(
+            self._client.switch_margin_mode,
+            category=self._category,
+            symbol=symbol,
+            tradeMode=trade_mode,
         )
-        status_map = {
-            "open": OrderStatus.SUBMITTED,
-            "closed": OrderStatus.FILLED,
-            "canceled": OrderStatus.CANCELLED,
-            "expired": OrderStatus.EXPIRED,
-        }
-        result = OrderResult(
-            order_id=str(order.get("id", "")),
-            client_order_id=str(order.get("clientOrderId", "")),
-            symbol=order.get("symbol", ""),
-            side=order.get("side", ""),
-            order_type=order.get("type", ""),
-            status=status_map.get(order.get("status", ""), OrderStatus.SUBMITTED),
-            price=float(order.get("price", 0) or 0),
-            average=float(order.get("average", 0) or 0),
-            amount=float(order.get("amount", 0) or 0),
-            filled=float(order.get("filled", 0) or 0),
-            remaining=float(order.get("remaining", 0) or 0),
-            cost=float(order.get("cost", 0) or 0),
-            fee=float(
-                order.get("fee", {}).get("cost", 0) if isinstance(order.get("fee"), dict) else 0
-            ),
-            fee_currency=order.get("fee", {}).get("currency", "")
-            if isinstance(order.get("fee"), dict)
-            else "",
-            timestamp=float(order.get("timestamp", 0) or 0),
-            raw=order,
+        code = result.get("retCode", -1)
+        msg = result.get("retMsg", "")
+
+        if code == 0:
+            logger.info("Set margin mode for %s to %s", symbol, mode)
+            return True
+
+        # "already" in message means it's already set — not an error
+        if "already" in msg.lower() or code == 110043:
+            logger.debug("Margin mode for %s already %s", symbol, mode)
+            return True
+
+        logger.warning("Set margin mode failed for %s: %s (code=%d)", symbol, msg, code)
+        return False
+
+    async def set_position_mode(self, symbol: str, hedge: bool) -> bool:
+        mode = 3 if hedge else 0
+        result = await self._run_sync(
+            self._client.switch_position_mode,
+            category=self._category,
+            symbol=symbol,
+            coin="USDT",
+            mode=mode,
         )
-        print(
-            f"[EXIT] ByBitExchange._parse_order_result | returned=OrderResult(order_id={result.order_id} status={result.status})"
+        return (
+            result.get("retCode") == 0
+            or "already" in str(result.get("retMsg", "")).lower()
         )
-        return result
+
+    # ── Account ───────────────────────────────────────────
+
+    async def get_balance(self, currency: str = "USDT") -> Balance:
+        result = await self._run_sync(
+            self._client.get_wallet_balance,
+            accountType="UNIFIED",
+            coin=currency,
+        )
+        accounts = result.get("result", {}).get("list", [])
+        if accounts:
+            coins = accounts[0].get("coin", [])
+            for c in coins:
+                if c.get("coin") == currency:
+                    return Balance(
+                        currency=currency,
+                        total=float(c.get("equity", 0)),
+                        available=float(c.get("availableToWithdraw", 0)),
+                        locked=float(c.get("locked", 0)),
+                    )
+        return Balance(currency=currency, total=0.0, available=0.0)
+
+    # ── WebSocket ─────────────────────────────────────────
+
+    async def subscribe_ticker(self, symbol: str, callback: Any) -> None:
+        if self._ws_public:
+            self._ws_public.ticker_stream(symbol=symbol, callback=callback)
+
+    async def subscribe_ohlcv(self, symbol: str, timeframe: str, callback: Any) -> None:
+        if self._ws_public:
+            interval_map = {
+                "1m": "1", "3m": "3", "5m": "5", "15m": "15",
+                "30m": "30", "1h": "60", "4h": "240",
+            }
+            interval = interval_map.get(timeframe, "1")
+            self._ws_public.kline_stream(interval=interval, symbol=symbol, callback=callback)
+
+    async def subscribe_orderbook(self, symbol: str, callback: Any) -> None:
+        if self._ws_public:
+            self._ws_public.orderbook_stream(depth=25, symbol=symbol, callback=callback)
+
+    async def subscribe_trades(self, symbol: str, callback: Any) -> None:
+        if self._ws_public:
+            self._ws_public.trade_stream(symbol=symbol, callback=callback)
+
+    async def subscribe_positions(self, callback: Any) -> None:
+        if self._ws_private:
+            self._ws_private.position_stream(callback=callback)
+
+    async def subscribe_orders(self, callback: Any) -> None:
+        if self._ws_private:
+            self._ws_private.order_stream(callback=callback)

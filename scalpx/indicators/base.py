@@ -1,23 +1,29 @@
-"""Base indicator interface."""
+"""Base indicator class."""
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from typing import Any
+import abc
+from typing import Optional
 
+import numpy as np
 import pandas as pd
 
 
-class BaseIndicator(ABC):
+class BaseIndicator(abc.ABC):
     """Abstract base for all indicators."""
 
-    name: str = "Base"
+    name: str = "base"
     category: str = "unknown"
 
-    @abstractmethod
-    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Compute indicator and add columns to DataFrame."""
+    @abc.abstractmethod
+    def calculate(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Calculate indicator values. Input df must have OHLCV columns."""
+        ...
 
-    def required_columns(self) -> list[str]:
-        """Columns required before computation."""
-        return ["open", "high", "low", "close", "volume"]
+    def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+        return self.calculate(df)
+
+    def get_latest(self, df: pd.DataFrame) -> dict:
+        """Get latest indicator values as dict."""
+        result = self.calculate(df)
+        return {col: result[col].iloc[-1] for col in result.columns if col not in df.columns}

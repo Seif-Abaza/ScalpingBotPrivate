@@ -1,2 +1,0 @@
-[console_scripts]
-scalpx = scalpx.core.__main__:main

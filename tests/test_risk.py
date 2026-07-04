@@ -1,108 +1,82 @@
-"""Tests for the risk manager."""
-
-from __future__ import annotations
+"""Tests for risk management."""
 
 import pytest
 from scalpx.risk.manager import RiskManager
+from scalpx.core.events import EventBus
+from scalpx.core.types import OrderRequest, OrderSide, OrderType
 
 
-class TestRiskManager:
-    def test_can_open_within_limits(self, risk_config):
-        rm = RiskManager(risk_config)
-        state = {
-            "balance": 10000.0,
-            "daily_pnl": 0.0,
-            "peak_balance": 10000.0,
-            "open_positions": [],
-        }
-        assert rm.can_open(state) is True
+@pytest.fixture
+def risk_manager():
+    config = {
+        "max_daily_loss_percent": 5.0,
+        "max_position_size_usdt": 1000.0,
+        "max_leverage": 10,
+        "max_open_positions": 5,
+        "cooldown_seconds": 0,  # Disable for testing
+        "circuit_breaker": {
+            "enabled": True,
+            "max_consecutive_losses": 3,
+            "cooldown_minutes": 1,
+        },
+    }
+    return RiskManager(config, EventBus())
 
-    def test_can_open_blocked_by_max_positions(self, risk_config):
-        rm = RiskManager(risk_config)
-        state = {
-            "balance": 10000.0,
-            "daily_pnl": 0.0,
-            "peak_balance": 10000.0,
-            "open_positions": [{}] * 5,
-        }
-        assert rm.can_open(state) is False
 
-    def test_can_open_blocked_by_daily_loss(self, risk_config):
-        rm = RiskManager(risk_config)
-        state = {
-            "balance": 10000.0,
-            "daily_pnl": -350.0,  # > 3% of 10000
-            "peak_balance": 10000.0,
-            "open_positions": [],
-        }
-        assert rm.can_open(state) is False
+@pytest.mark.asyncio
+async def test_can_trade_default(risk_manager):
+    can, reason = await risk_manager.can_trade("BTCUSDT")
+    assert can is True
+    assert reason == "OK"
 
-    def test_can_open_blocked_by_drawdown(self, risk_config):
-        rm = RiskManager(risk_config)
-        state = {
-            "balance": 8500.0,
-            "daily_pnl": 0.0,
-            "peak_balance": 10000.0,  # 15% drawdown > 10% limit
-            "open_positions": [],
-        }
-        assert rm.can_open(state) is False
 
-    def test_can_open_blocked_by_zero_balance(self, risk_config):
-        rm = RiskManager(risk_config)
-        state = {
-            "balance": 0.0,
-            "daily_pnl": 0.0,
-            "peak_balance": 10000.0,
-            "open_positions": [],
-        }
-        assert rm.can_open(state) is False
+@pytest.mark.asyncio
+async def test_kill_switch(risk_manager):
+    await risk_manager.activate_kill_switch()
+    can, reason = await risk_manager.can_trade("BTCUSDT")
+    assert can is False
+    assert "Kill switch" in reason
 
-    def test_position_size(self, risk_config):
-        rm = RiskManager(risk_config)
-        size = rm.position_size(10000, 50000, 49500)
-        assert size > 0
+    risk_manager.deactivate_kill_switch()
+    can, reason = await risk_manager.can_trade("BTCUSDT")
+    assert can is True
 
-    def test_position_size_zero_on_bad_input(self, risk_config):
-        rm = RiskManager(risk_config)
-        assert rm.position_size(10000, 0, 49500) == 0
-        assert rm.position_size(10000, 50000, 0) == 0
 
-    def test_stop_loss_buy(self, risk_config):
-        rm = RiskManager(risk_config)
-        sl = rm.calc_stop_loss(100.0, 2.0, "buy")
-        assert sl < 100.0
-        assert sl == 100.0 - 2.0 * 1.5
+@pytest.mark.asyncio
+async def test_order_size_check(risk_manager):
+    request = OrderRequest(
+        symbol="BTCUSDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=1.0,
+        price=100000.0,  # $100k > max $1k
+    )
+    allowed, reason = await risk_manager.check_order(request)
+    assert allowed is False
+    assert "exceeds max" in reason
 
-    def test_stop_loss_sell(self, risk_config):
-        rm = RiskManager(risk_config)
-        sl = rm.calc_stop_loss(100.0, 2.0, "sell")
-        assert sl > 100.0
 
-    def test_take_profit_buy(self, risk_config):
-        rm = RiskManager(risk_config)
-        tp = rm.calc_take_profit(100.0, 97.0, "buy")
-        assert tp > 100.0
+@pytest.mark.asyncio
+async def test_order_within_limits(risk_manager):
+    request = OrderRequest(
+        symbol="BTCUSDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=0.001,
+        price=50000.0,  # $50 < max $1k
+    )
+    allowed, reason = await risk_manager.check_order(request)
+    assert allowed is True
 
-    def test_take_profit_sell(self, risk_config):
-        rm = RiskManager(risk_config)
-        tp = rm.calc_take_profit(100.0, 103.0, "sell")
-        assert tp < 100.0
 
-    def test_trailing_stop_buy(self, risk_config):
-        rm = RiskManager(risk_config)
-        pos = {"side": "buy", "stop_loss": 95.0, "entry_price": 100.0}
-        new_sl = rm.update_trailing_stop(pos, 105.0)
-        assert new_sl > 95.0
+def test_consecutive_losses(risk_manager):
+    risk_manager.record_trade_result(-100)
+    risk_manager.record_trade_result(-50)
+    risk_manager.record_trade_result(-30)
+    assert risk_manager._consecutive_losses == 3
 
-    def test_trailing_stop_sell(self, risk_config):
-        rm = RiskManager(risk_config)
-        pos = {"side": "sell", "stop_loss": 105.0, "entry_price": 100.0}
-        new_sl = rm.update_trailing_stop(pos, 95.0)
-        assert new_sl < 105.0
 
-    def test_trailing_stop_disabled(self, risk_config):
-        risk_config["use_trailing_stop"] = False
-        rm = RiskManager(risk_config)
-        pos = {"side": "buy", "stop_loss": 95.0, "entry_price": 100.0}
-        new_sl = rm.update_trailing_stop(pos, 105.0)
-        assert new_sl == 95.0
+def test_consecutive_losses_reset(risk_manager):
+    risk_manager.record_trade_result(-100)
+    risk_manager.record_trade_result(50)  # Win resets
+    assert risk_manager._consecutive_losses == 0

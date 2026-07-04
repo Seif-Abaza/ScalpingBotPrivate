@@ -1,111 +1,100 @@
-"""Tests for the EventBus."""
+"""Tests for the event bus."""
 
-from __future__ import annotations
-
+import asyncio
 import pytest
-from scalpx.core.events import EventBus, EventType, Event
+from scalpx.core.events import EventBus, Event, EventType
+
+
+@pytest.fixture
+def bus():
+    return EventBus()
 
 
 @pytest.mark.asyncio
-async def test_event_bus_subscribe_and_publish(event_bus):
-    """Test basic subscribe/publish flow."""
+async def test_subscribe_and_publish(bus):
     received = []
 
-    async def handler(event):
+    async def handler(event: Event):
         received.append(event)
 
-    event_bus.subscribe(EventType.SIGNAL, handler)
-    await event_bus.publish(
-        Event(
-            type=EventType.SIGNAL,
-            data={"symbol": "BTC/USDT", "direction": "BUY"},
-        )
-    )
+    bus.subscribe(EventType.TICKER, handler)
+    await bus.publish(Event(event_type=EventType.TICKER, data="test"))
 
     assert len(received) == 1
-    assert received[0].data["symbol"] == "BTC/USDT"
+    assert received[0].data == "test"
 
 
 @pytest.mark.asyncio
-async def test_event_bus_multiple_handlers(event_bus):
-    """Test multiple handlers for same event type."""
+async def test_multiple_handlers(bus):
     count = {"a": 0, "b": 0}
 
-    async def h_a(e):
+    async def handler_a(event):
         count["a"] += 1
 
-    async def h_b(e):
+    async def handler_b(event):
         count["b"] += 1
 
-    event_bus.subscribe(EventType.MARKET_DATA, h_a)
-    event_bus.subscribe(EventType.MARKET_DATA, h_b)
-
-    await event_bus.publish(Event(type=EventType.MARKET_DATA, data={}))
+    bus.subscribe(EventType.SIGNAL, handler_a)
+    bus.subscribe(EventType.SIGNAL, handler_b)
+    await bus.publish(Event(event_type=EventType.SIGNAL))
 
     assert count["a"] == 1
     assert count["b"] == 1
 
 
 @pytest.mark.asyncio
-async def test_event_bus_no_cross_subscription(event_bus):
-    """Test that handlers only receive subscribed event types."""
+async def test_global_handler(bus):
     received = []
 
-    async def handler(e):
-        received.append(e)
+    async def global_handler(event):
+        received.append(event.event_type)
 
-    event_bus.subscribe(EventType.SIGNAL, handler)
-    await event_bus.publish(Event(type=EventType.MARKET_DATA, data={}))
+    bus.subscribe_all(global_handler)
+    await bus.publish(Event(event_type=EventType.TICKER))
+    await bus.publish(Event(event_type=EventType.SIGNAL))
 
+    assert EventType.TICKER in received
+    assert EventType.SIGNAL in received
+
+
+@pytest.mark.asyncio
+async def test_unsubscribe(bus):
+    count = {"a": 0}
+
+    async def handler(event):
+        count["a"] += 1
+
+    bus.subscribe(EventType.ERROR, handler)
+    await bus.publish(Event(event_type=EventType.ERROR))
+    assert count["a"] == 1
+
+    bus.unsubscribe(EventType.ERROR, handler)
+    await bus.publish(Event(event_type=EventType.ERROR))
+    assert count["a"] == 1  # Not called again
+
+
+@pytest.mark.asyncio
+async def test_history(bus):
+    for i in range(5):
+        await bus.publish(Event(event_type=EventType.TICKER, data=i))
+
+    history = bus.get_history(EventType.TICKER, limit=3)
+    assert len(history) == 3
+    assert history[-1].data == 4
+
+
+@pytest.mark.asyncio
+async def test_pause_resume(bus):
+    received = []
+
+    async def handler(event):
+        received.append(1)
+
+    bus.subscribe(EventType.TICKER, handler)
+    bus.pause()
+    await bus.publish(Event(event_type=EventType.TICKER))
     assert len(received) == 0
 
-
-@pytest.mark.asyncio
-async def test_event_bus_handler_error_doesnt_break(event_bus):
-    """Test that handler errors don't prevent other handlers from running."""
-    results = []
-
-    async def bad_handler(event):
-        raise ValueError("boom")
-
-    async def good_handler(event):
-        results.append("ok")
-
-    event_bus.subscribe(EventType.ORDER_FILLED, bad_handler)
-    event_bus.subscribe(EventType.ORDER_FILLED, good_handler)
-
-    await event_bus.publish(Event(type=EventType.ORDER_FILLED, data={}))
-
-    assert results == ["ok"]
-
-
-@pytest.mark.asyncio
-async def test_event_fields():
-    """Test Event dataclass fields."""
-    event = Event(
-        type=EventType.SIGNAL,
-        data={"extra": 1},
-        source="test_strategy",
-    )
-
-    assert event.type == EventType.SIGNAL
-    assert event.data["extra"] == 1
-    assert event.source == "test_strategy"
-    assert event.id is not None
-    assert event.timestamp is not None
-
-
-@pytest.mark.asyncio
-async def test_event_to_dict():
-    """Test Event serialization."""
-    event = Event(
-        type=EventType.SIGNAL,
-        data={"symbol": "ETH/USDT"},
-        source="ema_cross",
-    )
-    d = event.to_dict()
-    assert d["type"] == "signal"
-    assert d["data"]["symbol"] == "ETH/USDT"
-    assert d["source"] == "ema_cross"
-    assert "id" in d
-    assert "timestamp" in d
+    bus.resume()
+    await bus.publish(Event(event_type=EventType.TICKER))
+    assert len(received) == 1

@@ -1,73 +1,48 @@
-"""Volume indicators — OBV, VWAP, Volume SMA, Volume Ratio, AD Line."""
+"""Volume indicators: OBV, Volume Profile."""
 
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-import pandas_ta as ta
 
 from scalpx.indicators.base import BaseIndicator
 
 
-class VolumeIndicators(BaseIndicator):
-    """All volume-based indicators."""
-
-    name = "Volume"
+class OBV(BaseIndicator):
+    name = "obv"
     category = "volume"
 
-    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
-        c = df["close"]
-        h = df["high"]
-        lo = df["low"]
-        v = df["volume"]
+    def calculate(self, df: pd.DataFrame) -> pd.DataFrame:
+        result = df.copy()
+        direction = result["close"].diff().apply(lambda x: 1 if x > 0 else (-1 if x < 0 else 0))
+        result["obv"] = (result["volume"] * direction).cumsum()
+        return result
 
-        # OBV
-        df["obv"] = ta.obv(c, v)
 
-        # VWAP
-        tp = (h + lo + c) / 3
-        df["vwap"] = (tp * v).cumsum() / v.cumsum().replace(0, np.nan)
+class VolumeProfile(BaseIndicator):
+    name = "volume_profile"
+    category = "volume"
 
-        # Volume SMA
-        df["vol_sma20"] = ta.sma(v, length=20)
-        df["vol_sma50"] = ta.sma(v, length=50)
-        if "vol_sma20" in df.columns:
-            df["vol_ratio"] = v / df["vol_sma20"].replace(0, np.nan)
+    def __init__(self, bins: int = 50) -> None:
+        self.bins = bins
 
-        # AD Line
-        df["ad_line"] = ta.ad(h, lo, c, v)
+    def calculate(self, df: pd.DataFrame) -> pd.DataFrame:
+        result = df.copy()
+        price_bins = np.linspace(result["low"].min(), result["high"].max(), self.bins + 1)
+        bin_centers = (price_bins[:-1] + price_bins[1:]) / 2
+        volume_at_price = np.zeros(self.bins)
 
-        # Pivots
-        h_shifted = df["high"].shift(1)
-        l_shifted = df["low"].shift(1)
-        c_shifted = df["close"].shift(1)
-        pp = (h_shifted + l_shifted + c_shifted) / 3
-        df["pivot"] = pp
-        df["r1"] = 2 * pp - l_shifted
-        df["s1"] = 2 * pp - h_shifted
-        df["r2"] = pp + (h_shifted - l_shifted)
-        df["s2"] = pp - (h_shifted - l_shifted)
-        df["r3"] = h_shifted + 2 * (pp - l_shifted)
-        df["s3"] = l_shifted - 2 * (h_shifted - pp)
+        for _, row in result.iterrows():
+            for j in range(self.bins):
+                if price_bins[j] <= row["close"] < price_bins[j + 1]:
+                    volume_at_price[j] += row["volume"]
+                    break
 
-        # Fibonacci
-        if len(df) >= 50:
-            w = df.tail(50)
-            hi, lo_val = w["high"].max(), w["low"].min()
-            diff = hi - lo_val
-            for name, ratio in [(0, 0), (236, 0.236), (382, 0.382), (500, 0.5),
-                                (618, 0.618), (786, 0.786), (1000, 1.0)]:
-                df[f"fib_{name}"] = hi - diff * ratio
-
-        # Heikin Ashi
-        ha_close = (df["open"] + df["high"] + df["low"] + df["close"]) / 4
-        ha_open = pd.Series(index=df.index, dtype=float)
-        ha_open.iloc[0] = (df["open"].iloc[0] + df["close"].iloc[0]) / 2
-        for i in range(1, len(df)):
-            ha_open.iloc[i] = (ha_open.iloc[i - 1] + ha_close.iloc[i - 1]) / 2
-        df["ha_open"] = ha_open
-        df["ha_close"] = ha_close
-        df["ha_high"] = pd.concat([df["high"], ha_open, ha_close], axis=1).max(axis=1)
-        df["ha_low"] = pd.concat([df["low"], ha_open, ha_close], axis=1).min(axis=1)
-
-        return df
+        poc_idx = np.argmax(volume_at_price)
+        result.attrs["volume_profile"] = {
+            "poc_price": float(bin_centers[poc_idx]),
+            "poc_volume": float(volume_at_price[poc_idx]),
+            "bins": bin_centers.tolist(),
+            "volumes": volume_at_price.tolist(),
+        }
+        return result

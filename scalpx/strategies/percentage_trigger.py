@@ -1,154 +1,128 @@
-"""Percentage Trigger Strategy — HIGHEST PRIORITY.
-
-Trades when price moves a configurable percentage from a reference price.
-Supports ping-pong mode (reverse after fill), cooldown, and multiple modes
-(long, short, hedge).
-
-Must work with ByBit Testnet.
-"""
+"""Percentage Trigger strategy — the primary requested strategy."""
 
 from __future__ import annotations
 
-import time
-from typing import Optional
+import logging
+from datetime import datetime, timezone
+from typing import Any, Optional
 
 import pandas as pd
 
-from scalpx.strategies.base import StrategyBase, safe_val
-from scalpx.core.types import Direction, SignalResult
+from scalpx.strategies.base import BaseStrategy
+from scalpx.core.types import OrderSide, OrderType, Signal
+
+logger = logging.getLogger("scalpx.strategy.percentage_trigger")
 
 
-class PercentageTriggerStrategy(StrategyBase):
-    """Percentage-based trigger strategy with ping-pong mode.
-
-    Configuration:
-        reference_price: "last_trade" | "mid_price"
-        buy_drop_pct: Percentage drop from reference to trigger buy
-        sell_rise_pct: Percentage rise from reference to trigger sell
-        reverse_after_fill: If True, switch direction after each fill (ping-pong)
-        cooldown_seconds: Minimum seconds between signals
-        mode: "long" | "short" | "hedge"
+class PercentageTriggerStrategy(BaseStrategy):
+    """
+    Buy when price drops X% from reference, sell when price rises Y%.
+    Optionally reverse direction after each fill.
     """
 
-    name = "Percentage Trigger"
-    strategy_id = "percentage_trigger"
+    name = "percentage_trigger"
+    description = "Buy on X% drop, sell on Y% rise from reference price."
 
-    def __init__(self, params=None):
-        super().__init__(params)
-        self._reference_price: float | None = None
-        self._last_signal_time: float = 0.0
-        self._last_direction: Direction | None = None
-        self._initialized: bool = False
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.reference_type = self.params.get("reference_price", "last_trade")
+        self.buy_drop_pct = self.params.get("buy_drop_percent", 1.0)
+        self.sell_rise_pct = self.params.get("sell_rise_percent", 1.0)
+        self.reverse_after_fill = self.params.get("reverse_after_fill", True)
+        self.side = self.params.get("side", "both")
 
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        close = safe_val(df["close"], -1)
-        if close is None:
-            return SignalResult.hold(self.name, "No close price")
+        self._reference_prices: dict[str, float] = {}
+        self._last_action: dict[str, str] = {}
+        self._entry_prices: dict[str, float] = {}
 
-        # Parameters
-        ref_type = self.params.get("reference_price", "last_trade")
-        buy_drop_pct = self.params.get("buy_drop_pct", 1.0)
-        sell_rise_pct = self.params.get("sell_rise_pct", 1.0)
-        reverse_after_fill = self.params.get("reverse_after_fill", True)
-        cooldown_seconds = self.params.get("cooldown_seconds", 60)
-        mode = self.params.get("mode", "long")  # long | short | hedge
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        if self.side == "short":
+            return None
 
-        # Initialize reference price
-        if not self._initialized:
-            self._update_reference(close, ref_type, df)
-            self._initialized = True
+        close = df["close"].iloc[-1]
+        ref_price = self._get_reference_price(symbol, df)
+        if ref_price is None:
+            return None
 
-        if self._reference_price is None or self._reference_price <= 0:
-            return SignalResult.hold(self.name, "No valid reference price")
+        drop_pct = ((ref_price - close) / ref_price) * 100
 
-        # Cooldown check
-        now = time.time()
-        if now - self._last_signal_time < cooldown_seconds:
-            remaining = cooldown_seconds - (now - self._last_signal_time)
-            return SignalResult.hold(self.name, f"Cooldown: {remaining:.0f}s remaining")
+        if drop_pct >= self.buy_drop_pct:
+            if self.reverse_after_fill and self._last_action.get(symbol) == "buy":
+                return None
 
-        # Calculate percentage change from reference
-        pct_change = (close - self._reference_price) / self._reference_price * 100
+            self._reference_prices[symbol] = close
+            self._entry_prices[symbol] = close
+            self._last_action[symbol] = "buy"
 
-        # Ping-pong logic: if reverse_after_fill, alternate direction
-        if reverse_after_fill and self._last_direction == Direction.BUY:
-            # Last was buy, now looking for sell
-            if pct_change >= sell_rise_pct:
-                return self._emit_signal(Direction.SELL, close, pct_change,
-                    f"Rise {pct_change:.2f}% >= {sell_rise_pct}% from ref {self._reference_price:.4f}",
-                    ref_type, df)
-        elif reverse_after_fill and self._last_direction == Direction.SELL:
-            # Last was sell, now looking for buy
-            if pct_change <= -buy_drop_pct:
-                return self._emit_signal(Direction.BUY, close, pct_change,
-                    f"Drop {abs(pct_change):.2f}% >= {buy_drop_pct}% from ref {self._reference_price:.4f}",
-                    ref_type, df)
-        else:
-            # No previous signal or no ping-pong: check both directions
-            if mode in ("long", "hedge") and pct_change <= -buy_drop_pct:
-                return self._emit_signal(Direction.BUY, close, pct_change,
-                    f"Drop {abs(pct_change):.2f}% >= {buy_drop_pct}% from ref {self._reference_price:.4f}",
-                    ref_type, df)
+            return Signal(
+                symbol=symbol,
+                side=OrderSide.BUY,
+                strength=1.0,
+                strategy=self.name,
+                reason=f"Price dropped {drop_pct:.2f}% from ref {ref_price:.2f}",
+                reason_code="PCT_TRIGGER_BUY",
+                price=close,
+                order_type=OrderType.LIMIT,
+            )
+        return None
 
-            if mode in ("short", "hedge") and pct_change >= sell_rise_pct:
-                return self._emit_signal(Direction.SELL, close, pct_change,
-                    f"Rise {pct_change:.2f}% >= {sell_rise_pct}% from ref {self._reference_price:.4f}",
-                    ref_type, df)
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        if self.side == "long":
+            return None
 
-        return SignalResult.hold(self.name,
-            f"No trigger: change={pct_change:.2f}% (buy@-{buy_drop_pct}%/sell@+{sell_rise_pct}%), ref={self._reference_price:.4f}")
+        close = df["close"].iloc[-1]
+        entry = self._entry_prices.get(symbol)
 
-    def _emit_signal(
-        self, direction: Direction, price: float, pct_change: float,
-        reason: str, ref_type: str, df: pd.DataFrame,
-    ) -> SignalResult:
-        """Emit signal and update state."""
-        # Calculate confidence based on how far past threshold
-        buy_drop = self.params.get("buy_drop_pct", 1.0)
-        sell_rise = self.params.get("sell_rise_pct", 1.0)
-        threshold = buy_drop if direction == Direction.BUY else sell_rise
-        overshoot = abs(abs(pct_change) - threshold) / threshold
-        conf = 60 + min(25, int(overshoot * 30))
+        if entry is None:
+            ref_price = self._get_reference_price(symbol, df)
+            if ref_price is None:
+                return None
+            rise_pct = ((close - ref_price) / ref_price) * 100
+            if rise_pct >= self.sell_rise_pct:
+                self._reference_prices[symbol] = close
+                self._entry_prices[symbol] = close
+                self._last_action[symbol] = "sell"
+                return Signal(
+                    symbol=symbol, side=OrderSide.SELL, strength=1.0,
+                    strategy=self.name,
+                    reason=f"Short: price rose {rise_pct:.2f}% from ref {ref_price:.2f}",
+                    reason_code="PCT_TRIGGER_SHORT",
+                    price=close, order_type=OrderType.LIMIT,
+                )
+            return None
 
-        self._last_signal_time = time.time()
-        self._last_direction = direction
+        rise_pct = ((close - entry) / entry) * 100
 
-        # Update reference price for next signal
-        ref_type = self.params.get("reference_price", "last_trade")
-        self._update_reference(price, ref_type, df)
+        if rise_pct >= self.sell_rise_pct:
+            if self.reverse_after_fill and self._last_action.get(symbol) == "sell":
+                return None
 
-        return SignalResult(direction, min(90, conf), reason, self.name,
-                           metadata={"reference_price": self._reference_price, "pct_change": pct_change})
+            self._reference_prices[symbol] = close
+            self._last_action[symbol] = "sell"
 
-    def _update_reference(self, price: float, ref_type: str, df: pd.DataFrame) -> None:
-        """Update the reference price."""
-        if ref_type == "last_trade":
-            self._reference_price = price
-        elif ref_type == "mid_price":
-            if "bb_middle" in df.columns:
-                mid = safe_val(df["bb_middle"], -1)
-                self._reference_price = mid if mid else price
-            else:
-                self._reference_price = price
-        else:
-            self._reference_price = price
+            return Signal(
+                symbol=symbol, side=OrderSide.SELL, strength=1.0,
+                strategy=self.name,
+                reason=f"Price rose {rise_pct:.2f}% from entry {entry:.2f}",
+                reason_code="PCT_TRIGGER_SELL",
+                price=close, order_type=OrderType.LIMIT,
+            )
+        return None
 
-    def update_reference_price(self, price: float) -> None:
-        """Manually update reference price (e.g., from order fill)."""
-        self._reference_price = price
+    def _get_reference_price(self, symbol: str, df: pd.DataFrame) -> Optional[float]:
+        if symbol in self._reference_prices:
+            return self._reference_prices[symbol]
+        if self.reference_type == "vwap":
+            from scalpx.indicators.trend import VWAPIndicator
+            vwap_df = VWAPIndicator().calculate(df)
+            return vwap_df["vwap"].iloc[-1]
+        return df["close"].iloc[-1]
 
-    def get_state(self) -> dict:
-        """Get current strategy state for persistence."""
-        return {
-            "reference_price": self._reference_price,
-            "last_signal_time": self._last_signal_time,
-            "last_direction": self._last_direction.value if self._last_direction else None,
-        }
-
-    def restore_state(self, state: dict) -> None:
-        """Restore strategy state from persistence."""
-        self._reference_price = state.get("reference_price")
-        self._last_signal_time = state.get("last_signal_time", 0.0)
-        dir_str = state.get("last_direction")
-        self._last_direction = Direction(dir_str) if dir_str else None
-        self._initialized = self._reference_price is not None
+    async def on_tick(self, symbol: str) -> None:
+        if symbol not in self._reference_prices:
+            try:
+                ticker = await self.exchange.get_ticker(symbol)
+                self._reference_prices[symbol] = ticker.last
+            except Exception:
+                pass
+        await super().on_tick(symbol)

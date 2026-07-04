@@ -1,559 +1,404 @@
-"""Main trading engine — orchestrates all components via event-driven pipeline."""
+"""Main trading engine — orchestrates all components."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import time
-from typing import Any
+import signal
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
 
-from scalpx.core.events import Event, EventBus, EventType
+from scalpx.core.container import Container
+from scalpx.core.events import (
+    EventBus,
+    Event,
+    EventType,
+    FillEvent,
+    MarketEvent,
+    OrderEvent,
+    PositionEvent,
+    RiskEvent,
+    SignalEvent,
+)
+from scalpx.core.registry import PluginRegistry, registry
 from scalpx.core.types import (
-    BalanceInfo,
-    Direction,
+    Balance,
+    OHLCV,
+    Order,
     OrderRequest,
     OrderSide,
+    OrderStatus,
     OrderType,
-    SignalResult,
-    TickerInfo,
+    Position,
+    PositionSide,
+    Signal,
+    Ticker,
 )
-from config.loader import Config
 
-log = logging.getLogger("scalpx.engine")
+logger = logging.getLogger("scalpx.engine")
 
 
 class TradingEngine:
-    """Central engine that wires together all subsystems.
+    """Main trading engine coordinating all framework components."""
 
-    Pipeline: MarketData → Indicator → Strategy → Risk → Order → Fill → Position
-
-    Supports multi-symbol concurrent trading with independent strategy instances.
-    """
-
-    def __init__(self, config: Config):
-        log.debug(
-            "ENTER TradingEngine.__init__ | exchange_id=%s symbols=%s timeframe=%s",
-            config.exchange.id,
-            config.trading.symbols,
-            config.trading.timeframe,
-        )
+    def __init__(self, config: dict[str, Any], container: Optional[Container] = None) -> None:
         self.config = config
-        self.event_bus = EventBus(max_history=5000)
-        self._running = False
+        self.container = container or Container()
+        self.event_bus = EventBus()
+        self.registry = registry
+        self.running = False
         self._tasks: list[asyncio.Task] = []
+        self._start_time: Optional[datetime] = None
 
-        # Components (initialized via setup)
-        self._exchange = None
-        self._indicator_engine = None
-        self._risk_manager = None
-        self._order_manager = None
-        self._position_manager = None
-        self._notification_manager = None
-        self._data_feed = None
-        self._strategies: dict[str, Any] = {}  # symbol -> strategy instances
+        # Core state
+        self.positions: dict[str, Position] = {}
+        self.open_orders: dict[str, Order] = {}
+        self.balances: dict[str, Balance] = {}
+        self.latest_tickers: dict[str, Ticker] = {}
+        self.latest_candles: dict[str, dict[str, list[OHLCV]]] = {}
 
-        # State
-        self._balance = BalanceInfo()
-        self._symbols: list[str] = list(config.trading.symbols)
-        self._tick_count = 0
-        log.debug(
-            "EXIT TradingEngine.__init__ | symbols=%s balance=%s",
-            self._symbols,
-            self._balance.free,
-        )
-
-    # ─── Component Injection ──────────────────────────────────────────────
-
-    def set_exchange(self, exchange: Any) -> None:
-        log.debug("ENTER TradingEngine.set_exchange | exchange=%s", type(exchange).__name__)
-        self._exchange = exchange
-        log.debug("EXIT TradingEngine.set_exchange | done")
-
-    def set_indicator_engine(self, engine: Any) -> None:
-        log.debug("ENTER TradingEngine.set_indicator_engine | engine=%s", type(engine).__name__)
-        self._indicator_engine = engine
-        log.debug("EXIT TradingEngine.set_indicator_engine | done")
-
-    def set_risk_manager(self, manager: Any) -> None:
-        log.debug("ENTER TradingEngine.set_risk_manager | manager=%s", type(manager).__name__)
-        self._risk_manager = manager
-        log.debug("EXIT TradingEngine.set_risk_manager | done")
-
-    def set_order_manager(self, manager: Any) -> None:
-        log.debug("ENTER TradingEngine.set_order_manager | manager=%s", type(manager).__name__)
-        self._order_manager = manager
-        log.debug("EXIT TradingEngine.set_order_manager | done")
-
-    def set_position_manager(self, manager: Any) -> None:
-        log.debug("ENTER TradingEngine.set_position_manager | manager=%s", type(manager).__name__)
-        self._position_manager = manager
-        log.debug("EXIT TradingEngine.set_position_manager | done")
-
-    def set_notification_manager(self, manager: Any) -> None:
-        log.debug(
-            "ENTER TradingEngine.set_notification_manager | manager=%s", type(manager).__name__
-        )
-        self._notification_manager = manager
-        log.debug("EXIT TradingEngine.set_notification_manager | done")
-
-    def set_data_feed(self, feed: Any) -> None:
-        log.debug("ENTER TradingEngine.set_data_feed | feed=%s", type(feed).__name__)
-        self._data_feed = feed
-        log.debug("EXIT TradingEngine.set_data_feed | done")
-
-    def set_strategies(self, strategies: dict[str, list[Any]]) -> None:
-        """Set strategies per symbol. {symbol: [strategy1, strategy2, ...]}"""
-        log.debug("ENTER TradingEngine.set_strategies | strategies=%s", strategies)
-        self._strategies = strategies
-        log.debug("EXIT TradingEngine.set_strategies | done")
-
-    # ─── Lifecycle ────────────────────────────────────────────────────────
-
-    async def start(self) -> None:
-        """Start the trading engine."""
-        log.debug("ENTER TradingEngine.start | running=%s", self._running)
-        if self._running:
-            log.warning("Engine already running")
-            log.debug("EXIT TradingEngine.start | already running, return")
-            return
-
-        log.info("Starting SCALPX engine v2.0")
-        self._running = True
-
-        # Connect exchange
-        if self._exchange:
-            log.info("Connecting to exchange...")
-            log.debug(
-                "ENTER TradingEngine.start | connecting exchange=%s",
-                type(self._exchange).__name__,
-            )
-            await self._exchange.connect()
-            log.debug("ENTER TradingEngine.start | exchange connected, fetching balance")
-            bal = await self._exchange.fetch_balance()
-            self._balance = bal
-            log.info("Connected — balance: %.2f %s", bal.free, bal.currency)
-            log.info("STATE: free=%.2f used=%.2f total=%.2f", bal.free, bal.used, bal.total)
-            log.debug(
-                "EXIT TradingEngine.start | balance=%s %s used=%s total=%s",
-                bal.free,
-                bal.currency,
-                bal.used,
-                bal.total,
-            )
-
-        # Auto-select symbols if none configured
-        if not self._symbols and self._exchange:
-            log.info("Auto-selecting symbols...")
-            log.debug("ENTER TradingEngine.start | auto-selecting symbols")
-            self._symbols = await self._auto_select_symbols()
-            log.info("Selected %d symbols: %s", len(self._symbols), self._symbols)
-            log.debug("EXIT TradingEngine.start | auto-selected symbols=%s", self._symbols)
+        # Component references (set during initialize)
+        self._exchange: Any = None
+        self._strategy: Any = None
+        self._risk_manager: Any = None
+        self._order_manager: Any = None
+        self._position_manager: Any = None
+        self._data_feed: Any = None
+        self._notification_manager: Any = None
+        self._database: Any = None
 
         # Register event handlers
         self._register_handlers()
-        log.debug("Event handlers registered")
-        log.debug("ENTER TradingEngine.start | event handlers registered")
-
-        # Start main loop
-        task = asyncio.create_task(self._main_loop())
-        self._tasks.append(task)
-        log.debug(
-            "ENTER TradingEngine.start | main loop task created, total tasks=%d",
-            len(self._tasks),
-        )
-
-        await self.event_bus.publish(
-            Event(
-                type=EventType.ENGINE_STARTED,
-                data={"symbols": self._symbols},
-                source="engine",
-            )
-        )
-        log.info("Engine started with %d symbols", len(self._symbols))
-        log.debug(
-            "EXIT TradingEngine.start | ENGINE_STARTED event published, symbols=%s",
-            self._symbols,
-        )
-
-    async def stop(self) -> None:
-        """Stop the trading engine gracefully."""
-        log.debug("ENTER TradingEngine.stop | running=%s tasks=%d", self._running, len(self._tasks))
-        log.info("Stopping engine...")
-        self._running = False
-
-        for task in self._tasks:
-            task.cancel()
-        self._tasks.clear()
-        log.debug(
-            "ENTER TradingEngine.stop | tasks cancelled, exchange=%s",
-            type(self._exchange).__name__ if self._exchange else None,
-        )
-
-        if self._exchange:
-            await self._exchange.disconnect()
-            log.debug("ENTER TradingEngine.stop | exchange disconnected")
-
-        await self.event_bus.publish(
-            Event(
-                type=EventType.ENGINE_STOPPED,
-                source="engine",
-            )
-        )
-        log.info("Engine stopped")
-        log.debug("EXIT TradingEngine.stop | ENGINE_STOPPED published")
-
-    @property
-    def is_running(self) -> bool:
-        return self._running
-
-    @property
-    def running(self) -> bool:
-        return self._running
-
-    # ─── Main Loop ───────────────────────────────────────────────────────
-
-    async def _main_loop(self) -> None:
-        """Main trading loop — polls market data and processes signals."""
-        interval = self.config.trading.poll_interval_seconds
-        log.debug("ENTER TradingEngine._main_loop | interval=%ss", interval)
-        loop_count = 0
-
-        while self._running:
-            try:
-                loop_count += 1
-                if loop_count % 10 == 0:
-                    log.debug("ENTER TradingEngine._main_loop | loop iteration=%d", loop_count)
-                await self._tick()
-            except asyncio.CancelledError:
-                log.debug("EXIT TradingEngine._main_loop | CancelledError")
-                break
-            except Exception as e:
-                log.debug("EXIT TradingEngine._main_loop | Exception: %s: %s", type(e).__name__, e)
-                log.error("Tick error: %s", e)
-                await self.event_bus.publish(
-                    Event(
-                        type=EventType.ERROR,
-                        data={"error": str(e), "phase": "tick"},
-                        source="engine",
-                    )
-                )
-            await asyncio.sleep(interval)
-        log.debug("EXIT TradingEngine._main_loop | loop ended")
-
-    async def _tick(self) -> None:
-        """Single tick: fetch data → compute indicators → generate signals → execute."""
-        self._tick_count += 1
-
-        # Heartbeat log every 10 ticks
-        if self._tick_count % 10 == 0:
-            log.info(
-                "HEARTBEAT: tick=%d symbols=%d balance=%.2f running=%s",
-                self._tick_count,
-                len(self._symbols),
-                self._balance.free if self._balance else 0,
-                self._running,
-            )
-            log.debug(
-                "ENTER TradingEngine._tick | tick=%d symbols=%d balance=%.2f",
-                self._tick_count,
-                len(self._symbols),
-                self._balance.free if self._balance else 0,
-            )
-
-        # Update balance periodically
-        if self._tick_count % 10 == 0 and self._exchange:
-            self._balance = await self._exchange.fetch_balance()
-            log.debug("Balance updated: %.2f %s", self._balance.free, self._balance.currency)
-
-        for symbol in self._symbols:
-            try:
-                log.info("Processing symbol: %s", symbol)
-                await self._process_symbol(symbol)
-            except Exception as e:
-                log.debug("EXIT TradingEngine._tick | Error on %s: %s", symbol, type(e).__name__)
-                log.error("Error processing %s: %s", symbol, e)
-
-    async def _process_symbol(self, symbol: str) -> None:
-        """Process a single symbol through the pipeline."""
-        log.debug("ENTER TradingEngine._process_symbol | symbol=%s", symbol)
-        if not self._exchange or not self._indicator_engine:
-            log.debug(
-                "EXIT TradingEngine._process_symbol | missing exchange or indicator_engine, skip"
-            )
-            return
-
-        # 1. Fetch market data
-        timeframe = self.config.trading.timeframe
-        df = await self._exchange.fetch_ohlcv(symbol, timeframe, 200)
-        if df is None or len(df) < 55:
-            log.debug("Insufficient data for %s: len=%s", symbol, len(df) if df is not None else 0)
-            log.debug(
-                "EXIT TradingEngine._process_symbol | insufficient data: df=%s",
-                "None" if df is None else f"len={len(df)}",
-            )
-            return
-
-        price = float(df["close"].iloc[-1])
-        log.info(
-            "PRICE[%s]: %.4f (close) bid=%.4f ask=%.4f volume=%.2f",
-            symbol,
-            price,
-            float(df["close"].iloc[-2]) if len(df) > 1 else price,
-            price,
-            float(df["volume"].sum()) if len(df) > 0 else 0,
-        )
-        log.debug(
-            "ENTER TradingEngine._process_symbol | %s close=%.4f rows=%d", symbol, price, len(df)
-        )
-
-        # 2. Compute indicators
-        df = self._indicator_engine.compute(df)
-        log.debug("Indicators computed for %s: %s", symbol, list(df.columns))
-        log.debug(
-            "ENTER TradingEngine._process_symbol | indicators computed, cols=%s",
-            list(df.columns)[-5:],
-        )
-
-        # 3. Publish market data event
-        await self.event_bus.publish(
-            Event(
-                type=EventType.CANDLE,
-                data={"symbol": symbol, "timeframe": timeframe, "close": price},
-                source="data_feed",
-            )
-        )
-
-        # 4. Run strategies
-        strategies = self._strategies.get(symbol, [])
-        log.debug("Running %d strategies for %s", len(strategies), symbol)
-        log.debug(
-            "ENTER TradingEngine._process_symbol | running %d strategies for %s",
-            len(strategies),
-            symbol,
-        )
-        for strategy in strategies:
-            try:
-                sig = strategy.signal(df, pair=symbol)
-                if sig.direction != Direction.HOLD:
-                    log.info(
-                        "ACTION: Signal %s for %s by %s",
-                        sig.direction.value,
-                        symbol,
-                        sig.strategy_name,
-                    )
-                    log.debug(
-                        "EXIT TradingEngine._process_symbol | SIGNAL %s from %s for %s",
-                        sig.direction.value,
-                        sig.strategy_name,
-                        symbol,
-                    )
-                    await self.event_bus.publish(
-                        Event(
-                            type=EventType.SIGNAL,
-                            data={"symbol": symbol, "signal": sig.to_dict()},
-                            source=strategy.name,
-                        )
-                    )
-                    await self._handle_signal(symbol, sig, df)
-                else:
-                    log.debug("Signal HOLD from %s for %s", sig.strategy_name, symbol)
-            except Exception as e:
-                log.debug(
-                    "EXIT TradingEngine._process_symbol | strategy %s error: %s",
-                    strategy.name,
-                    type(e).__name__,
-                )
-                log.error("Strategy %s error on %s: %s", strategy.name, symbol, e)
-
-    async def _handle_signal(self, symbol: str, signal: SignalResult, df: Any) -> None:
-        """Route signal through risk check and order creation."""
-        log.debug(
-            "ENTER TradingEngine._handle_signal | symbol=%s direction=%s strategy=%s",
-            symbol,
-            signal.direction.value,
-            signal.strategy_name,
-        )
-        if not self._risk_manager or not self._order_manager:
-            log.warning("Risk/Order manager not set, skipping signal handling")
-            log.debug(
-                "EXIT TradingEngine._handle_signal | missing risk_manager=%s or order_manager=%s",
-                self._risk_manager,
-                self._order_manager,
-            )
-            return
-
-        # Risk check
-        risk_ok, risk_reason = self._risk_manager.check_signal(symbol, signal, self._balance, df)
-        if not risk_ok:
-            log.info("STATE: Signal BLOCKED by risk for %s — %s", symbol, risk_reason)
-            log.debug("EXIT TradingEngine._handle_signal | BLOCKED: %s", risk_reason)
-            return
-
-        log.info("STATE: Signal APPROVED by risk for %s", symbol)
-        log.debug("ENTER TradingEngine._handle_signal | APPROVED, creating order")
-
-        # Create order
-        side = OrderSide.BUY if signal.direction == Direction.BUY else OrderSide.SELL
-        price = float(df["close"].iloc[-1])
-        atr = (
-            float(df["atr"].iloc[-1])
-            if "atr" in df.columns and not df["atr"].isna().iloc[-1]
-            else price * 0.003
-        )
-
-        log.info(
-            "ACTION: Creating %s order for %s size=%.6f @ %.4f SL=%.4f TP=%.4f",
-            side.value,
-            symbol,
-            self._balance.free,
-            price,
-            atr,
-            price,
-        )
-        log.debug(
-            "ENTER TradingEngine._handle_signal | side=%s price=%.4f atr=%.4f balance=%.2f",
-            side.value,
-            price,
-            atr,
-            self._balance.free,
-        )
-
-        # Calculate SL/TP
-        sl = self._risk_manager.calc_stop_loss(price, atr, side.value)
-        tp = self._risk_manager.calc_take_profit(price, sl, side.value)
-        size = self._risk_manager.position_size(self._balance.free, price, sl)
-
-        if size <= 0:
-            log.warning("STATE: Calculated order size is 0 or negative, skipping")
-            log.debug("EXIT TradingEngine._handle_signal | size=%.6f <= 0, skip", size)
-            return
-
-        log.info(
-            "STATE: Order size calculated: %.6f (balance: %.2f %s)",
-            size,
-            self._balance.free,
-            self._balance.currency,
-        )
-        log.debug("ENTER TradingEngine._handle_signal | sl=%.4f tp=%.4f size=%.6f", sl, tp, size)
-
-        order = OrderRequest(
-            symbol=symbol,
-            side=side,
-            order_type=OrderType.MARKET,
-            amount=size,
-            stop_loss=sl,
-            take_profit=tp,
-            metadata={"strategy": signal.strategy_name, "signal": signal.to_dict()},
-        )
-
-        await self.event_bus.publish(
-            Event(
-                type=EventType.ORDER_NEW,
-                data={"symbol": symbol, "side": side.value, "size": size, "sl": sl, "tp": tp},
-                source="engine",
-            )
-        )
-
-        result = await self._order_manager.submit(order)
-        if result:
-            log.info(
-                "STATE: Order SUBMITTED — %s %s size=%.6f SL=%.4f TP=%.4f",
-                side.value,
-                symbol,
-                size,
-                sl,
-                tp,
-            )
-            log.debug(
-                "EXIT TradingEngine._handle_signal | SUBMITTED: %s %s size=%.6f SL=%.4f TP=%.4f",
-                side.value,
-                symbol,
-                size,
-                sl,
-                tp,
-            )
-        else:
-            log.debug("EXIT TradingEngine._handle_signal | submit returned None")
-
-    async def _auto_select_symbols(self) -> list[str]:
-        """Auto-select top symbols by volume/volatility."""
-        log.debug("ENTER TradingEngine._auto_select_symbols | no params")
-        if not self._exchange:
-            log.debug("EXIT TradingEngine._auto_select_symbols | no exchange, return []")
-            return []
-        try:
-            tickers = await self._exchange.fetch_tickers()
-            log.debug("ENTER TradingEngine._auto_select_symbols | got %d tickers", len(tickers))
-            candidates = []
-            for sym, t in tickers.items():
-                if not sym.endswith("/USDT"):
-                    continue
-                vol = t.get("quote_volume", 0) or 0
-                if vol < 500_000:
-                    continue
-                pct = abs(t.get("change_pct", 0) or 0)
-                candidates.append({"symbol": sym, "volume": vol, "volatility": pct})
-            candidates.sort(key=lambda x: x["volume"] * x["volatility"], reverse=True)
-            selected = [c["symbol"] for c in candidates[: self.config.trading.max_symbols]]
-            log.debug("EXIT TradingEngine._auto_select_symbols | selected=%s", selected)
-            return selected
-        except Exception as e:
-            log.error("Auto-select failed: %s", e)
-            log.debug(
-                "EXIT TradingEngine._auto_select_symbols | exception=%s: %s", type(e).__name__, e
-            )
-            return []
 
     def _register_handlers(self) -> None:
-        """Register default event handlers."""
-        log.debug("ENTER TradingEngine._register_handlers | no params")
-        self.event_bus.subscribe(EventType.ORDER_FILLED, self._on_order_filled)
-        self.event_bus.subscribe(EventType.POSITION_SL_HIT, self._on_sl_hit)
-        self.event_bus.subscribe(EventType.POSITION_TP_HIT, self._on_tp_hit)
-        log.debug("EXIT TradingEngine._register_handlers | done")
+        """Register core engine event handlers."""
+        self.event_bus.subscribe(EventType.FILL, self._on_fill)
+        self.event_bus.subscribe(EventType.ORDER_UPDATE, self._on_order_update)
+        self.event_bus.subscribe(EventType.POSITION_UPDATE, self._on_position_update)
+        self.event_bus.subscribe(EventType.RISK_ALERT, self._on_risk_alert)
+        self.event_bus.subscribe(EventType.ERROR, self._on_error)
 
-    async def _on_order_filled(self, event: Event) -> None:
-        """Handle order fill events."""
-        log.debug("ENTER TradingEngine._on_order_filled | event.data=%s", event.data)
-        log.info("Order filled: %s", event.data)
-        log.debug("EXIT TradingEngine._on_order_filled | done")
+    async def initialize(self) -> None:
+        """Initialize all components."""
+        from scalpx.exchange.factory import ExchangeFactory
+        from scalpx.risk.manager import RiskManager
+        from scalpx.orders.manager import OrderManager
+        from scalpx.position.manager import PositionManager
+        from scalpx.data.feed import DataFeed
+        from scalpx.notifications.manager import NotificationManager
+        from scalpx.database.repository import DatabaseRepository
+        from scalpx.strategies.base import load_strategy
 
-    async def _on_sl_hit(self, event: Event) -> None:
-        """Handle stop loss hit."""
-        log.debug("ENTER TradingEngine._on_sl_hit | event.data=%s", event.data)
-        log.info("Stop loss hit: %s", event.data)
-        log.debug("EXIT TradingEngine._on_sl_hit | done")
+        logger.info("Initializing SCALPX Engine v3.0...")
 
-    async def _on_tp_hit(self, event: Event) -> None:
-        """Handle take profit hit."""
-        log.debug("ENTER TradingEngine._on_tp_hit | event.data=%s", event.data)
-        log.info("Take profit hit: %s", event.data)
-        log.debug("EXIT TradingEngine._on_tp_hit | done")
+        # Database
+        db_config = self.config.get("database", {})
+        self._database = DatabaseRepository(db_config)
+        await self._database.initialize()
+        self.container.register("database", self._database)
 
-    @property
-    def connected(self) -> bool:
-        return (
-            self._exchange is not None
-            and hasattr(self._exchange, "_connected")
-            and self._exchange._connected
+        # Exchange
+        exc_config = self.config.get("exchange", {})
+        self._exchange = ExchangeFactory.create(exc_config)
+        await self._exchange.initialize()
+        self.container.register("exchange", self._exchange)
+
+        # Set leverage and margin mode
+        trading = self.config.get("trading", {})
+        for symbol in trading.get("symbols", []):
+            try:
+                await self._exchange.set_leverage(
+                    symbol, trading.get("leverage", 1)
+                )
+                await self._exchange.set_margin_mode(
+                    symbol, trading.get("margin_mode", "isolated")
+                )
+            except Exception as e:
+                err_str = str(e).lower()
+                # Bybit returns "not modified" for already-set values — safe to ignore
+                if "not modified" in err_str or "110043" in err_str:
+                    logger.debug("Config for %s already up to date", symbol)
+                else:
+                    logger.warning("Could not configure %s: %s", symbol, e)
+
+        # Risk manager
+        risk_config = self.config.get("risk", {})
+        self._risk_manager = RiskManager(risk_config, self.event_bus)
+        self.container.register("risk_manager", self._risk_manager)
+
+        # Order manager
+        order_config = self.config.get("orders", {})
+        retry_config = self.config.get("execution", {}).get("retry", {})
+        self._order_manager = OrderManager(
+            order_config, self._exchange, self.event_bus, retry_config
         )
+        self.container.register("order_manager", self._order_manager)
 
-    @property
-    def balance(self) -> BalanceInfo:
-        return self._balance
+        # Position manager
+        pos_config = self.config.get("position", {})
+        self._position_manager = PositionManager(
+            pos_config, self._exchange, self.event_bus
+        )
+        self.container.register("position_manager", self._position_manager)
 
-    @property
-    def daily_pnl(self) -> float:
-        return getattr(self._position_manager, "_daily_pnl", 0.0) if self._position_manager else 0.0
+        # Data feed
+        data_config = self.config.get("exchange", {})
+        self._data_feed = DataFeed(
+            self._exchange, self.event_bus, trading.get("symbols", []),
+            trading.get("timeframes", ["1m"]),
+        )
+        self.container.register("data_feed", self._data_feed)
 
-    @property
-    def total_pnl(self) -> float:
-        return getattr(self._position_manager, "_total_pnl", 0.0) if self._position_manager else 0.0
+        # Notifications
+        notif_config = self.config.get("notifications", {})
+        self._notification_manager = NotificationManager(notif_config, self.event_bus)
+        self.container.register("notifications", self._notification_manager)
 
-    @property
-    def trades_today(self) -> int:
-        return getattr(self._position_manager, "_trades_today", 0) if self._position_manager else 0
+        # Strategy
+        strat_config = self.config.get("strategy", {})
+        active_name = strat_config.get("active", "percentage_trigger")
+        strat_params = strat_config.get(active_name, strat_config.get("params", {}))
 
-    @property
-    def open_positions(self) -> list:
-        return []
+        self._strategy = load_strategy(
+            active_name,
+            params=strat_params,
+            event_bus=self.event_bus,
+            exchange=self._exchange,
+            risk_manager=self._risk_manager,
+        )
+        self.container.register("strategy", self._strategy)
+
+        # Wire up strategy to receive events
+        self.event_bus.subscribe(EventType.TICKER, self._strategy.on_market_data)
+        self.event_bus.subscribe(EventType.OHLCV, self._strategy.on_market_data)
+
+        logger.info("Engine initialized. Strategy: %s", active_name)
+        await self.event_bus.publish(Event(
+            event_type=EventType.ENGINE_START,
+            data={"strategy": active_name, "symbols": trading.get("symbols", [])},
+            source="engine",
+        ))
+
+    async def start(self) -> None:
+        """Start the trading engine."""
+        if self.running:
+            logger.warning("Engine already running")
+            return
+
+        self.running = True
+        self._start_time = datetime.now(timezone.utc)
+        logger.info("Starting SCALPX Engine...")
+
+        # Start data feed
+        self._tasks.append(asyncio.create_task(self._data_feed.start()))
+
+        # Start strategy loop
+        self._tasks.append(asyncio.create_task(self._strategy_loop()))
+
+        # Start position management loop
+        self._tasks.append(asyncio.create_task(self._position_loop()))
+
+        # Start heartbeat
+        self._tasks.append(asyncio.create_task(self._heartbeat_loop()))
+
+        logger.info("Engine started successfully")
+
+    async def stop(self) -> None:
+        """Gracefully stop the engine."""
+        logger.info("Stopping SCALPX Engine...")
+        self.running = False
+
+        # Cancel all tasks
+        for task in self._tasks:
+            task.cancel()
+
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
+        # Stop data feed
+        if self._data_feed:
+            await self._data_feed.stop()
+
+        # Close exchange connections
+        if self._exchange:
+            await self._exchange.close()
+
+        # Close database
+        if self._database:
+            await self._database.close()
+
+        await self.event_bus.publish(Event(
+            event_type=EventType.ENGINE_STOP,
+            data={"uptime": str(datetime.now(timezone.utc) - self._start_time) if self._start_time else "N/A"},
+            source="engine",
+        ))
+        logger.info("Engine stopped")
+
+    async def _strategy_loop(self) -> None:
+        """Main strategy evaluation loop."""
+        symbols = self.config.get("trading", {}).get("symbols", [])
+        while self.running:
+            try:
+                for symbol in symbols:
+                    # Check risk before processing
+                    can_trade, reason = await self._risk_manager.can_trade(symbol)
+                    if not can_trade:
+                        continue
+
+                    # Strategy evaluation happens via event handlers
+                    # but we also do a periodic explicit tick
+                    await self._strategy.on_tick(symbol)
+
+                await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error("Strategy loop error: %s", e, exc_info=True)
+                await self.event_bus.publish(Event(
+                    event_type=EventType.ERROR,
+                    data={"error": str(e), "component": "strategy_loop"},
+                    source="engine",
+                ))
+                await asyncio.sleep(5)
+
+    async def _position_loop(self) -> None:
+        """Periodic position management (trailing stops, breakeven, etc.)."""
+        while self.running:
+            try:
+                for symbol, position in list(self.positions.items()):
+                    await self._position_manager.update_position(position)
+
+                    # Check partial TP
+                    if self.config.get("position", {}).get("partial_tp", {}).get("enabled"):
+                        await self._position_manager.check_partial_tp(position)
+
+                    # Check trailing stop
+                    if self.config.get("position", {}).get("trailing_stop", {}).get("enabled"):
+                        await self._position_manager.check_trailing_stop(position)
+
+                    # Check breakeven
+                    if self.config.get("position", {}).get("breakeven", {}).get("enabled"):
+                        await self._position_manager.check_breakeven(position)
+
+                    # Check position timeout
+                    timeout = self.config.get("risk", {}).get("position_timeout_minutes", 0)
+                    if timeout > 0:
+                        await self._risk_manager.check_position_timeout(position, timeout)
+
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error("Position loop error: %s", e, exc_info=True)
+                await asyncio.sleep(5)
+
+    async def _heartbeat_loop(self) -> None:
+        """Periodic heartbeat."""
+        while self.running:
+            try:
+                await self.event_bus.publish(Event(
+                    event_type=EventType.HEARTBEAT,
+                    data={
+                        "positions": len(self.positions),
+                        "open_orders": len(self.open_orders),
+                        "running": self.running,
+                    },
+                    source="engine",
+                ))
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                await asyncio.sleep(30)
+
+    # ── Event handlers ────────────────────────────────────
+
+    async def _on_fill(self, event: Event) -> None:
+        """Handle fill events — update positions and notify."""
+        if isinstance(event, FillEvent) and event.order:
+            order = event.order
+            logger.info(
+                "FILL: %s %s %.4f @ %.2f (fee: %.4f)",
+                order.side.value, order.symbol, event.fill_amount,
+                event.fill_price, event.fee,
+            )
+            # Persist to database
+            if self._database:
+                await self._database.save_order(order)
+
+    async def _on_order_update(self, event: Event) -> None:
+        """Handle order updates."""
+        if isinstance(event, OrderEvent) and event.order:
+            order = event.order
+            self.open_orders[order.client_order_id] = order
+            if order.status in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
+                self.open_orders.pop(order.client_order_id, None)
+
+    async def _on_position_update(self, event: Event) -> None:
+        """Handle position updates."""
+        if isinstance(event, PositionEvent) and event.position:
+            pos = event.position
+            if pos.size == 0:
+                self.positions.pop(pos.symbol, None)
+            else:
+                self.positions[pos.symbol] = pos
+
+    async def _on_risk_alert(self, event: Event) -> None:
+        """Handle risk alerts."""
+        if isinstance(event, RiskEvent):
+            logger.warning("RISK ALERT [%s]: %s", event.reason_code, event.message)
+            if event.level == "critical":
+                logger.critical("CRITICAL RISK — Triggering kill switch")
+                await self._risk_manager.activate_kill_switch()
+
+    async def _on_error(self, event: Event) -> None:
+        """Handle error events."""
+        logger.error("Engine error event: %s", event.data)
+
+    # ── Utility methods ───────────────────────────────────
+
+    async def place_order(self, request: OrderRequest) -> Optional[Order]:
+        """High-level order placement with risk checks."""
+        # Risk check
+        allowed, reason = await self._risk_manager.check_order(request)
+        if not allowed:
+            logger.warning("Order rejected by risk: %s — %s", request.symbol, reason)
+            return None
+
+        return await self._order_manager.place_order(request)
+
+    async def get_balance(self, currency: str = "USDT") -> Balance:
+        """Get balance for a currency."""
+        balance = await self._exchange.get_balance(currency)
+        self.balances[currency] = balance
+        return balance
+
+    async def sync_positions(self) -> None:
+        """Sync positions from exchange."""
+        positions = await self._exchange.get_positions()
+        for pos in positions:
+            if pos.size != 0:
+                self.positions[pos.symbol] = pos
+            else:
+                self.positions.pop(pos.symbol, None)
+
+    def get_status(self) -> dict[str, Any]:
+        """Get engine status summary."""
+        return {
+            "running": self.running,
+            "uptime": str(datetime.now(timezone.utc) - self._start_time) if self._start_time else "N/A",
+            "positions": {s: {
+                "side": p.side.value,
+                "size": p.size,
+                "entry": p.entry_price,
+                "mark": p.mark_price,
+                "pnl": p.unrealized_pnl,
+                "pnl_pct": p.pnl_percent,
+            } for s, p in self.positions.items()},
+            "open_orders": len(self.open_orders),
+            "balances": {c: b.available for c, b in self.balances.items()},
+            "strategy": self.config.get("strategy", {}).get("active", "unknown"),
+        }

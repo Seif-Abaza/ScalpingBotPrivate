@@ -1,61 +1,51 @@
-"""Volume Spike Strategy."""
+"""Volume Spike strategy."""
 
 from __future__ import annotations
+
+from typing import Optional
+
 import pandas as pd
-from scalpx.strategies.base import StrategyBase, safe_val
-from scalpx.core.types import Direction, SignalResult
+
+from scalpx.strategies.base import BaseStrategy
+from scalpx.core.types import OrderSide, OrderType, Signal
 
 
-class VolumeSpikeStrategy(StrategyBase):
-    """Detects volume anomalies and trades in the direction of the spike.
+class VolumeSpikeStrategy(BaseStrategy):
+    name = "volume_spike"
+    description = "Enter on volume spikes with price confirmation."
 
-    A volume spike is defined as current volume > multiplier * average volume.
-    Direction is determined by candle direction (bullish/bearish candle).
-    """
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.vol_mult = self.params.get("volume_multiplier", 2.0)
+        self.lookback = self.params.get("lookback", 20)
+        self.price_change_min = self.params.get("price_change_min", 0.5)
 
-    name = "Volume Spike"
-    strategy_id = "volume_spike"
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        avg_vol = df["volume"].iloc[-(self.lookback + 1):-1].mean()
+        current_vol = df["volume"].iloc[-1]
+        price_change = ((df["close"].iloc[-1] - df["open"].iloc[-1]) / df["open"].iloc[-1]) * 100
 
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        spike_mult = self.params.get("spike_multiplier", 2.5)
-        lookback = self.params.get("lookback", 20)
+        if current_vol > avg_vol * self.vol_mult and price_change > self.price_change_min:
+            return Signal(
+                symbol=symbol, side=OrderSide.BUY, strength=min(current_vol / avg_vol, 3.0),
+                strategy=self.name,
+                reason=f"Volume spike {current_vol / avg_vol:.1f}x, price +{price_change:.2f}%",
+                reason_code="VOL_SPIKE_UP", price=df["close"].iloc[-1],
+                order_type=OrderType.MARKET,
+            )
+        return None
 
-        if "volume" not in df.columns:
-            return SignalResult.hold(self.name, "No volume data")
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        avg_vol = df["volume"].iloc[-(self.lookback + 1):-1].mean()
+        current_vol = df["volume"].iloc[-1]
+        price_change = ((df["open"].iloc[-1] - df["close"].iloc[-1]) / df["open"].iloc[-1]) * 100
 
-        vol_now = safe_val(df["volume"], -1)
-        if vol_now is None:
-            return SignalResult.hold(self.name, "NaN volume")
-
-        avg_vol = df["volume"].iloc[-lookback:].mean()
-        if pd.isna(avg_vol) or avg_vol == 0:
-            return SignalResult.hold(self.name, "Zero avg volume")
-
-        vol_ratio = vol_now / avg_vol
-
-        if vol_ratio < spike_mult:
-            return SignalResult.hold(self.name, f"Volume ratio {vol_ratio:.2f}x < {spike_mult}x threshold")
-
-        close = safe_val(df["close"], -1)
-        open_price = safe_val(df["open"], -1) if "open" in df.columns else None
-        if close is None or open_price is None:
-            return SignalResult.hold(self.name, "Missing OHLC data")
-
-        # Direction from candle body
-        bullish = close > open_price
-        conf = 55 + min(30, int((vol_ratio - spike_mult) * 10))
-
-        # RSI confirmation
-        rsi = safe_val(df["rsi"], -1) if "rsi" in df.columns else None
-        if rsi is not None:
-            if bullish and rsi < 60:
-                conf += 10
-            elif not bullish and rsi > 40:
-                conf += 10
-
-        if bullish:
-            return SignalResult(Direction.BUY, min(90, conf),
-                f"Volume spike {vol_ratio:.1f}x avg (bullish candle)", self.name)
-        else:
-            return SignalResult(Direction.SELL, min(90, conf),
-                f"Volume spike {vol_ratio:.1f}x avg (bearish candle)", self.name)
+        if current_vol > avg_vol * self.vol_mult and price_change > self.price_change_min:
+            return Signal(
+                symbol=symbol, side=OrderSide.SELL, strength=min(current_vol / avg_vol, 3.0),
+                strategy=self.name,
+                reason=f"Volume spike {current_vol / avg_vol:.1f}x, price -{price_change:.2f}%",
+                reason_code="VOL_SPIKE_DOWN", price=df["close"].iloc[-1],
+                order_type=OrderType.MARKET,
+            )
+        return None

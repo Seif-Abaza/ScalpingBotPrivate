@@ -1,1 +1,1 @@
-"""Dashboard package."""
+"""Textual TUI Dashboard for SCALPX."""

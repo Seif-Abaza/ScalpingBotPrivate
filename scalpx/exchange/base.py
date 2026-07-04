@@ -1,162 +1,136 @@
-"""Abstract base class for exchange adapters."""
+"""Abstract base exchange adapter."""
 
 from __future__ import annotations
 
 import abc
-import logging
-from typing import Any
-
-import pandas as pd
+from typing import Any, Optional
 
 from scalpx.core.types import (
-    BalanceInfo,
-    MarginMode,
-    OrderRequest,
-    OrderResult,
-    OrderSide,
-    OrderType,
-    PositionInfo,
-    PositionMode,
-    TickerInfo,
+    Balance, OHLCV, Order, OrderRequest, Position, Ticker, Trade,
 )
-
-log = logging.getLogger("scalpx.exchange.base")
 
 
 class BaseExchange(abc.ABC):
-    """Abstract exchange adapter interface.
+    """Base exchange adapter — all exchange implementations must inherit this."""
 
-    All exchange implementations must inherit from this class and
-    implement every abstract method.
-    """
-
-    def __init__(self, api_key: str, api_secret: str, sandbox: bool = True, **kwargs: Any):
-        log.debug("ENTER BaseExchange.__init__ | api_key=%s***, sandbox=%s", api_key[:4], sandbox)
-        self.api_key = api_key
-        self.api_secret = api_secret
-        self.sandbox = sandbox
-        self._connected = False
-        log.debug("EXIT BaseExchange.__init__ | initialized, sandbox=%s", sandbox)
-
-    @property
-    @abc.abstractmethod
-    def exchange_id(self) -> str:
-        """Exchange identifier (e.g. 'bybit')."""
+    def __init__(self, config: dict[str, Any]) -> None:
+        self.config = config
+        self.name: str = config.get("id", "unknown")
+        self.testnet: bool = config.get("testnet", True)
 
     @abc.abstractmethod
-    async def connect(self) -> None:
-        """Initialize connection and load markets."""
+    async def initialize(self) -> None:
+        """Initialize connection, authenticate, configure."""
+        ...
 
     @abc.abstractmethod
-    async def disconnect(self) -> None:
-        """Clean up connection."""
+    async def close(self) -> None:
+        """Close all connections."""
+        ...
 
-    @property
-    def is_connected(self) -> bool:
-        return self._connected
-
-    # ─── Market Data ─────────────────────────────────────────────────────
+    # ── Market Data ───────────────────────────────────────
 
     @abc.abstractmethod
-    async def fetch_balance(self, currency: str = "USDT") -> BalanceInfo:
-        """Fetch account balance."""
+    async def get_ticker(self, symbol: str) -> Ticker:
+        ...
 
     @abc.abstractmethod
-    async def fetch_ticker(self, symbol: str) -> TickerInfo:
-        """Fetch single ticker."""
-
-    @abc.abstractmethod
-    async def fetch_tickers(self, symbols: list[str] | None = None) -> dict[str, dict[str, Any]]:
-        """Fetch all or selected tickers."""
-
-    @abc.abstractmethod
-    async def fetch_ohlcv(
+    async def get_ohlcv(
         self, symbol: str, timeframe: str = "1m", limit: int = 200
-    ) -> pd.DataFrame | None:
-        """Fetch OHLCV candle data as DataFrame."""
+    ) -> list[OHLCV]:
+        ...
 
     @abc.abstractmethod
-    async def fetch_order_book(self, symbol: str, depth: int = 20) -> dict[str, Any]:
-        """Fetch order book."""
-
-    # ─── Order Management ────────────────────────────────────────────────
+    async def get_orderbook(self, symbol: str, limit: int = 20) -> dict[str, Any]:
+        ...
 
     @abc.abstractmethod
-    async def create_order(self, request: OrderRequest) -> OrderResult:
-        """Create an order from an OrderRequest."""
+    async def get_recent_trades(self, symbol: str, limit: int = 50) -> list[Trade]:
+        ...
 
     @abc.abstractmethod
-    async def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
-        """Cancel an open order."""
+    async def get_funding_rate(self, symbol: str) -> dict[str, Any]:
+        ...
+
+    @abc.abstractmethod
+    async def get_open_interest(self, symbol: str) -> dict[str, Any]:
+        ...
+
+    # ── Orders ────────────────────────────────────────────
+
+    @abc.abstractmethod
+    async def place_order(self, request: OrderRequest) -> Order:
+        ...
+
+    @abc.abstractmethod
+    async def cancel_order(self, symbol: str, order_id: str) -> bool:
+        ...
+
+    @abc.abstractmethod
+    async def cancel_all_orders(self, symbol: str) -> bool:
+        ...
 
     @abc.abstractmethod
     async def modify_order(
-        self,
-        order_id: str,
-        symbol: str,
-        price: float | None = None,
-        amount: float | None = None,
-        stop_price: float | None = None,
-    ) -> OrderResult:
-        """Modify an existing order."""
+        self, symbol: str, order_id: str, price: Optional[float] = None,
+        amount: Optional[float] = None, stop_price: Optional[float] = None,
+    ) -> Order:
+        ...
 
     @abc.abstractmethod
-    async def fetch_open_orders(self, symbol: str | None = None) -> list[OrderResult]:
-        """Fetch all open orders."""
+    async def get_order(self, symbol: str, order_id: str) -> Order:
+        ...
 
     @abc.abstractmethod
-    async def fetch_order(self, order_id: str, symbol: str) -> OrderResult:
-        """Fetch a single order by ID."""
+    async def get_open_orders(self, symbol: Optional[str] = None) -> list[Order]:
+        ...
 
-    # ─── Position Management ─────────────────────────────────────────────
-
-    @abc.abstractmethod
-    async def fetch_positions(self, symbols: list[str] | None = None) -> list[PositionInfo]:
-        """Fetch all open positions."""
+    # ── Positions ─────────────────────────────────────────
 
     @abc.abstractmethod
-    async def close_position(self, symbol: str, side: str, amount: float) -> OrderResult:
-        """Close a position (reduce-only market order)."""
-
-    # ─── Account Settings ────────────────────────────────────────────────
+    async def get_positions(self, symbol: Optional[str] = None) -> list[Position]:
+        ...
 
     @abc.abstractmethod
-    async def set_leverage(self, symbol: str, leverage: int) -> None:
-        """Set leverage for a symbol."""
+    async def set_leverage(self, symbol: str, leverage: int) -> bool:
+        ...
 
     @abc.abstractmethod
-    async def set_margin_mode(self, symbol: str, mode: MarginMode) -> None:
-        """Set margin mode (isolated/cross)."""
+    async def set_margin_mode(self, symbol: str, mode: str) -> bool:
+        ...
 
     @abc.abstractmethod
-    async def set_position_mode(self, mode: PositionMode) -> None:
-        """Set position mode (one-way/hedge)."""
+    async def set_position_mode(self, symbol: str, hedge: bool) -> bool:
+        ...
 
-    # ─── Helpers ─────────────────────────────────────────────────────────
+    # ── Account ───────────────────────────────────────────
 
-    def amount_to_precision(self, symbol: str, amount: float) -> float:
-        """Round amount to exchange precision. Override if needed."""
-        log.debug("ENTER BaseExchange.amount_to_precision | symbol=%s, amount=%s", symbol, amount)
-        result = amount
-        log.debug("EXIT BaseExchange.amount_to_precision | returned=%s", result)
-        return result
+    @abc.abstractmethod
+    async def get_balance(self, currency: str = "USDT") -> Balance:
+        ...
 
-    def price_to_precision(self, symbol: str, price: float) -> float:
-        """Round price to exchange precision. Override if needed."""
-        log.debug("ENTER BaseExchange.price_to_precision | symbol=%s, price=%s", symbol, price)
-        result = price
-        log.debug("EXIT BaseExchange.price_to_precision | returned=%s", result)
-        return result
+    # ── WebSocket ─────────────────────────────────────────
 
-    async def validate_connection(self) -> dict[str, Any]:
-        """Test connection by fetching balance."""
-        log.debug("ENTER BaseExchange.validate_connection")
-        try:
-            bal = await self.fetch_balance()
-            result = {"ok": True, "balance": {"free": bal.free, "total": bal.total}}
-            log.debug("EXIT BaseExchange.validate_connection | returned=%s", result)
-            return result
-        except Exception as e:
-            result = {"ok": False, "error": str(e)}
-            log.debug("EXIT BaseExchange.validate_connection | returned=%s", result)
-            return result
+    @abc.abstractmethod
+    async def subscribe_ticker(self, symbol: str, callback: Any) -> None:
+        ...
+
+    @abc.abstractmethod
+    async def subscribe_ohlcv(self, symbol: str, timeframe: str, callback: Any) -> None:
+        ...
+
+    @abc.abstractmethod
+    async def subscribe_orderbook(self, symbol: str, callback: Any) -> None:
+        ...
+
+    @abc.abstractmethod
+    async def subscribe_trades(self, symbol: str, callback: Any) -> None:
+        ...
+
+    @abc.abstractmethod
+    async def subscribe_positions(self, callback: Any) -> None:
+        ...
+
+    @abc.abstractmethod
+    async def subscribe_orders(self, callback: Any) -> None:
+        ...

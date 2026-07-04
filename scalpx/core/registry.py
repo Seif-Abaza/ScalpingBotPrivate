@@ -1,65 +1,88 @@
-"""Plugin registry for dynamic component loading."""
+"""Plugin registry for dynamic loading of components."""
 
 from __future__ import annotations
 
 import logging
 from typing import Any, Callable, Type
 
-log = logging.getLogger("scalpx.registry")
+logger = logging.getLogger("scalpx.registry")
 
 
 class PluginRegistry:
-    """Generic plugin registry for strategies, indicators, exchanges, etc.
+    """Central registry for plugins: strategies, indicators, exchanges, risk modules."""
 
-    Usage:
-        registry = PluginRegistry("strategies")
-        registry.register("ema_cross", EMACrossover)
-        cls = registry.get("ema_cross")
-    """
+    def __init__(self) -> None:
+        self._strategies: dict[str, Type] = {}
+        self._indicators: dict[str, Type] = {}
+        self._exchanges: dict[str, Type] = {}
+        self._risk_modules: dict[str, Type] = {}
+        self._execution_modules: dict[str, Type] = {}
 
-    def __init__(self, name: str):
-        self.name = name
-        self._plugins: dict[str, Type] = {}
-        self._factories: dict[str, Callable] = {}
+    # ── Strategy registration ─────────────────────────────
+    def register_strategy(self, name: str, cls: Type) -> None:
+        self._strategies[name.lower()] = cls
+        logger.info("Registered strategy: %s", name)
 
-    def register(self, key: str, cls: Type) -> None:
-        """Register a class by key."""
-        self._plugins[key] = cls
-        log.debug("Registered %s.%s", self.name, key)
+    def get_strategy(self, name: str) -> Type:
+        key = name.lower()
+        if key not in self._strategies:
+            raise KeyError(f"Strategy '{name}' not registered. Available: {list(self._strategies)}")
+        return self._strategies[key]
 
-    def register_factory(self, key: str, factory: Callable) -> None:
-        """Register a factory function by key."""
-        self._factories[key] = factory
-        log.debug("Registered factory %s.%s", self.name, key)
+    def list_strategies(self) -> list[str]:
+        return list(self._strategies.keys())
 
-    def get(self, key: str) -> Type | None:
-        """Get a registered class by key."""
-        return self._plugins.get(key)
+    # ── Indicator registration ────────────────────────────
+    def register_indicator(self, name: str, cls: Type) -> None:
+        self._indicators[name.lower()] = cls
+        logger.info("Registered indicator: %s", name)
 
-    def create(self, key: str, *args: Any, **kwargs: Any) -> Any:
-        """Create an instance from a registered class or factory."""
-        if key in self._factories:
-            return self._factories[key](*args, **kwargs)
-        cls = self._plugins.get(key)
-        if cls is None:
-            raise KeyError(f"Plugin '{key}' not found in '{self.name}' registry")
-        return cls(*args, **kwargs)
+    def get_indicator(self, name: str) -> Type:
+        key = name.lower()
+        if key not in self._indicators:
+            raise KeyError(f"Indicator '{name}' not registered.")
+        return self._indicators[key]
 
-    def has(self, key: str) -> bool:
-        """Check if a key is registered."""
-        return key in self._plugins or key in self._factories
+    def list_indicators(self) -> list[str]:
+        return list(self._indicators.keys())
 
-    def keys(self) -> list[str]:
-        """List all registered keys."""
-        return list(set(self._plugins.keys()) | set(self._factories.keys()))
+    # ── Exchange registration ─────────────────────────────
+    def register_exchange(self, name: str, cls: Type) -> None:
+        self._exchanges[name.lower()] = cls
 
-    def list_plugins(self) -> list[dict[str, str]]:
-        """List all registered plugins with metadata."""
-        result = []
-        for key, cls in self._plugins.items():
-            result.append({
-                "key": key,
-                "name": getattr(cls, "name", cls.__name__),
-                "description": (cls.__doc__ or "").split("\n")[0].strip(),
-            })
-        return result
+    def get_exchange(self, name: str) -> Type:
+        return self._exchanges[name.lower()]
+
+    def list_exchanges(self) -> list[str]:
+        return list(self._exchanges.keys())
+
+    # ── Risk module registration ──────────────────────────
+    def register_risk_module(self, name: str, cls: Type) -> None:
+        self._risk_modules[name.lower()] = cls
+
+    def get_risk_module(self, name: str) -> Type:
+        return self._risk_modules[name.lower()]
+
+    # ── Execution module registration ─────────────────────
+    def register_execution(self, name: str, cls: Type) -> None:
+        self._execution_modules[name.lower()] = cls
+
+    def get_execution(self, name: str) -> Type:
+        return self._execution_modules[name.lower()]
+
+    # ── Auto-register from decorators ─────────────────────
+    def strategy(self, name: str) -> Callable:
+        def decorator(cls: Type) -> Type:
+            self.register_strategy(name, cls)
+            return cls
+        return decorator
+
+    def indicator(self, name: str) -> Callable:
+        def decorator(cls: Type) -> Type:
+            self.register_indicator(name, cls)
+            return cls
+        return decorator
+
+
+# Global registry instance
+registry = PluginRegistry()

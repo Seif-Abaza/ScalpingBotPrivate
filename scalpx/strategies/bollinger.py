@@ -1,60 +1,49 @@
-"""Bollinger Bands Bounce/Breakout Strategy."""
+"""Bollinger Bands strategy."""
 
 from __future__ import annotations
+
+from typing import Optional
+
 import pandas as pd
-from scalpx.strategies.base import StrategyBase, safe_val
-from scalpx.core.types import Direction, SignalResult
+
+from scalpx.strategies.base import BaseStrategy
+from scalpx.indicators.volatility import BollingerBands as BBIndicator
+from scalpx.core.types import OrderSide, OrderType, Signal
 
 
-class BollingerStrategy(StrategyBase):
-    """Bollinger Bands bounce (mean reversion) and breakout signals.
+class BollingerStrategy(BaseStrategy):
+    name = "bollinger"
+    description = "Buy at lower band, sell at upper band (mean reversion)."
 
-    Bounce: Buy at lower band, sell at upper band.
-    Breakout: Buy on upper band break with volume, sell on lower band break.
-    """
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.period = self.params.get("period", 20)
+        self.std_dev = self.params.get("std_dev", 2.0)
 
-    name = "Bollinger Bands"
-    strategy_id = "bollinger"
+    async def should_buy(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        result = BBIndicator(self.period, self.std_dev).calculate(df)
+        close = df["close"].iloc[-1]
+        lower = result["bb_lower"].iloc[-1]
 
-    def _generate(self, df: pd.DataFrame) -> SignalResult:
-        required = ["bb_upper", "bb_middle", "bb_lower", "bb_pctb"]
-        for c in required:
-            if c not in df.columns:
-                return SignalResult.hold(self.name, f"Missing column: {c}")
+        if close <= lower:
+            return Signal(
+                symbol=symbol, side=OrderSide.BUY, strength=1.0,
+                strategy=self.name, reason="Price touched lower Bollinger Band",
+                reason_code="BB_LOWER_TOUCH", price=close,
+                order_type=OrderType.LIMIT,
+            )
+        return None
 
-        close = safe_val(df["close"], -1)
-        bb_u = safe_val(df["bb_upper"], -1)
-        bb_m = safe_val(df["bb_middle"], -1)
-        bb_l = safe_val(df["bb_lower"], -1)
-        pctb = safe_val(df["bb_pctb"], -1)
-        pctb_prev = safe_val(df["bb_pctb"], -2)
+    async def should_sell(self, symbol: str, df: pd.DataFrame) -> Optional[Signal]:
+        result = BBIndicator(self.period, self.std_dev).calculate(df)
+        close = df["close"].iloc[-1]
+        upper = result["bb_upper"].iloc[-1]
 
-        if any(v is None for v in [close, bb_u, bb_m, bb_l, pctb, pctb_prev]):
-            return SignalResult.hold(self.name, "NaN in BB values")
-
-        bb_width = safe_val(df.get("bb_width", pd.Series()), -1) or 0
-        mode = self.params.get("mode", "bounce")  # bounce | breakout
-
-        if mode == "bounce":
-            # Buy: price near lower band and turning up
-            if pctb < 0.1 and pctb > pctb_prev:
-                conf = 60 + min(25, int((0.1 - pctb) * 200))
-                return SignalResult(Direction.BUY, min(90, conf),
-                    f"BB bounce: %B={pctb:.3f} turning up from lower band", self.name)
-            # Sell: price near upper band and turning down
-            if pctb > 0.9 and pctb < pctb_prev:
-                conf = 60 + min(25, int((pctb - 0.9) * 200))
-                return SignalResult(Direction.SELL, min(90, conf),
-                    f"BB bounce: %B={pctb:.3f} turning down from upper band", self.name)
-        else:
-            # Breakout: price breaks band with expansion
-            if close > bb_u and pctb > 1.0 and pctb_prev <= 1.0:
-                conf = 55 + min(30, int(bb_width * 100))
-                return SignalResult(Direction.BUY, min(90, conf),
-                    f"BB breakout above upper (width={bb_width:.4f})", self.name)
-            if close < bb_l and pctb < 0.0 and pctb_prev >= 0.0:
-                conf = 55 + min(30, int(bb_width * 100))
-                return SignalResult(Direction.SELL, min(90, conf),
-                    f"BB breakout below lower (width={bb_width:.4f})", self.name)
-
-        return SignalResult.hold(self.name, f"No BB signal (%B={pctb:.3f})")
+        if close >= upper:
+            return Signal(
+                symbol=symbol, side=OrderSide.SELL, strength=1.0,
+                strategy=self.name, reason="Price touched upper Bollinger Band",
+                reason_code="BB_UPPER_TOUCH", price=close,
+                order_type=OrderType.LIMIT,
+            )
+        return None
